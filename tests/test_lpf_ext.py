@@ -182,3 +182,24 @@ class TestUninformative(unittest.TestCase):
             a, _ = _lpf(xf, H @ xf, Y, H, C, L, maxiter=3, sparse=sparse)
             b, _ = _lpf(xf, H @ xf, Y, H, C, L, maxiter=3, sparse=sparse, skip_uninformative=False)
             self.assertTrue(np.array_equal(a, b))
+
+
+class TestSelectionH(unittest.TestCase):
+
+    def test_selection_h_matches_matmul(self):
+        # a selection H (one 1 per row) takes the indexing path; result identical to passing C_pf @ H.T
+        for sparse in (False, True):
+            rng, xf, obs, H, C, L = _setup(seed=21)
+            Cfull = dap.MISC.create_periodic(0.1, xf.shape[0], 1 / xf.shape[0])
+            Y = H @ xf[:, :1] + 1.0
+            a, _ = _lpf(xf, H @ xf, Y, H, Cfull[obs], L, maxiter=3, sparse=sparse)
+            b, _ = _lpf(xf, H @ xf, Y, H, Cfull[obs], L, maxiter=3, sparse=sparse, C_obs=Cfull[obs] @ H.T)
+            self.assertTrue(np.array_equal(a, b))
+
+    def test_general_h_uses_matmul(self):
+        rng, xf, obs, H, C, L = _setup(seed=22)
+        H2 = 0.5 * H + 0.5 * np.roll(H, 1, axis=1)          # averaging operator: not a selection
+        Y = H2 @ xf[:, :1] + 1.0
+        a, _ = _lpf(xf, H2 @ xf, Y, H2, C, L, maxiter=2)
+        b, _ = _lpf(xf, H2 @ xf, Y, H2, C, L, maxiter=2, C_obs=C @ H2.T)
+        self.assertTrue(np.array_equal(a, b))

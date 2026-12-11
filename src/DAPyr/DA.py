@@ -437,7 +437,17 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
     hx = np.atleast_2d(hx)
 
     Nx, Ne = x.shape
-    HCH = np.matmul(C_pf, H.T) if C_obs is None else np.asarray(C_obs)
+    if C_obs is not None:
+        HCH = np.asarray(C_obs)
+    else:
+        # C_pf @ H.T; when H only selects state variables (one 1 per row, rest 0), the same values by indexing
+        # (exact: each product is rho*1 plus zeros) instead of an Ny x Nx x Ny matmul
+        Hd = np.asarray(H)
+        nz = Hd != 0
+        if Hd.ndim == 2 and np.all(np.sum(nz, axis=1) == 1) and np.all(Hd[nz] == 1):
+            HCH = np.ascontiguousarray(C_pf[:, np.argmax(nz, axis=1)])
+        else:
+            HCH = np.matmul(C_pf, H.T)
 
     keep = (qcpass == 0)
     if hx_obs is None:
