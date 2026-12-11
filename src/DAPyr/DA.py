@@ -112,7 +112,7 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
 
 
 def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng, merge_flag,
-                     n_moments, qm_moments, use_numba, diag, fast=False, abs_floors=False):
+                     n_moments, qm_moments, use_numba, diag, fast=False, abs_floors=False, uninf=None):
     '''One LPF pass (regularization + update) restricted, per observation, to the rows with rho > 0 and the
     observation's own row. Same arithmetic as the dense pass on those rows; rows with rho = 0 are left as they are.
     Returns (z, beta, res, omega of all rows after the last observation, ok).'''
@@ -146,6 +146,8 @@ def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, re
     lw = np.zeros((Nv, Ne))
     last_acc = np.full(Nv, -1); last_merge = np.full(Nv, -1); last_any = -1
     for i in range(Ny):
+        if uninf is not None and uninf[i]:
+            continue
         r = rows[i]
         last_acc[r] = i
         if fast:
@@ -217,7 +219,7 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
                cache_elems : int = 20_000_000,
                hx_obs : np.ndarray = None, C_obs : np.ndarray = None,
                use_numba : bool = False, diag : dict = None, sparse : bool = False,
-               rehx=None, fast_sparse : bool = False):
+               rehx=None, fast_sparse : bool = False, skip_uninformative : bool = True):
     '''Performs a Local Particle Filter update (Poterjoy 2016, 2022), following
     the MATLAB LPF (Oct 2026) that the DART LPF is synchronized with.
 
@@ -316,6 +318,14 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         and the merge. Default False (dense: every observation re-maps every variable, which for variables with zero
         localization re-applies the moment-matching merge toward their current weighted moments). With rho = 1
         everywhere both paths are the bootstrap PF.
+    skip_uninformative : bool, optional
+        True (default): an observation whose own likelihood weights are exactly
+        uniform (e.g. a masked or withheld observation, neg_log = 0) is skipped
+        in the update pass: no weight accumulation, no resampling, no merge. Its
+        localized term is a constant, removed by the log-weight normalization,
+        so only resampling noise is avoided; the test on the accumulated weights
+        misses such observations when neighbours have already changed their
+        row's weights. False: the old behaviour.
     diag : dict, optional
         If given, filled with diagnostics (no effect on the result or the random stream); also 'res_obs' (Ny:
         likelihood fraction left unassimilated per observation after the last pass) and 'hx_final' (final obs-space rows).
@@ -421,6 +431,8 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         if np.any(np.isnan(wo)):
             e_flag = 1
             return np.nan, e_flag
+        # observations with exactly uniform likelihood weights carry no information
+        uninf = np.all(wo == wo[:, :1], axis=1) if skip_uninformative else None
 
         # Localized log-weight terms log((Ne*w - 1)*rho + 1) for each obs; kept
         # from the regularization pass for the update pass when they fit in memory
@@ -431,7 +443,7 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
             return_sparse = _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn=MISC.get_reg,
                                               iy1=iy1, resample_neff=resample_neff, rng=rng, merge_flag=merge_flag,
                                               n_moments=n_moments, qm_moments=qm_moments, use_numba=use_numba, diag=diag,
-                                              fast=fast_sparse, abs_floors=abs_floors)
+                                              fast=fast_sparse, abs_floors=abs_floors, uninf=uninf)
             z, beta, res, omega_full, ok = return_sparse
             if not ok:
                 e_flag = 1
@@ -470,7 +482,10 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         lw = np.zeros((Nv, Ne))
         if use_numba:
             _wts_nb, _cf_nb = MISC.lpf_kernels()
+        omega = None
         for i in range(Ny):
+            if uninf is not None and uninf[i]:
+                continue
             if use_numba:
                 omega, zm, zv = _wts_nb(lw, cache[i] if cache is not None else logw_term(i),
                                                         beta, zo)
@@ -507,8 +522,8 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
             else:
                 z = MISC.pf_merge_cf(z, zo[:, ind], loc, zm, zv, omega, zo, n_moments, abs_floors)
 
-        # KDDM with the weights after the last observation
-        if kddm_flag == 1 and Ny > 0:
+        # KDDM with the weights after the last observation (uniform if all were uninformative)
+        if kddm_flag == 1 and Ny > 0 and omega is not None:
             z = MISC.kddm_rows(z, zo, omega, abs_floors=abs_floors)
 
         max_res = np.max(res[iy]) if Ny > 0 else 0.0

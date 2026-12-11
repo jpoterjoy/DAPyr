@@ -143,3 +143,42 @@ class TestRehx(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class _MaskedGauss:
+    '''Unit Gaussian likelihood with some observations masked (neg_log = 0: exactly uniform weights).'''
+    def __init__(self, mask):
+        self.mask = mask
+    def neg_log(self, y, hx):
+        d = 0.5 * (y - hx)**2
+        d[self.mask] = 0.0
+        return d
+
+
+class TestUninformative(unittest.TestCase):
+
+    def test_masked_obs_are_skipped(self):
+        # masked obs draw no resampling indices and are never merged; all other obs are processed as before
+        for sparse in (False, True):
+            rng, xf, obs, H, C, L = _setup(seed=13)
+            mask = np.zeros(len(obs), bool); mask[1::3] = True
+            Y = H @ xf[:, :1] + 1.5
+            d = {}
+            a, _ = _lpf(xf, H @ xf, Y, H, C, _MaskedGauss(mask), maxiter=3, sparse=sparse, diag=d)
+            self.assertTrue(np.all(np.isfinite(a)))
+            for u in d['uniq']:
+                self.assertTrue(np.all(np.isnan(u[mask])))
+                self.assertTrue(np.any(np.isfinite(u[~mask])))
+            d0 = {}
+            b, _ = _lpf(xf, H @ xf, Y, H, C, _MaskedGauss(mask), maxiter=3, sparse=sparse, diag=d0,
+                        skip_uninformative=False)
+            self.assertTrue(any(np.any(np.isfinite(u[mask])) for u in d0['uniq']))   # old path resamples them
+
+    def test_no_masked_obs_unchanged(self):
+        # without uninformative obs the switch changes nothing
+        for sparse in (False, True):
+            rng, xf, obs, H, C, L = _setup(seed=14)
+            Y = H @ xf[:, :1] + 1.0
+            a, _ = _lpf(xf, H @ xf, Y, H, C, L, maxiter=3, sparse=sparse)
+            b, _ = _lpf(xf, H @ xf, Y, H, C, L, maxiter=3, sparse=sparse, skip_uninformative=False)
+            self.assertTrue(np.array_equal(a, b))
