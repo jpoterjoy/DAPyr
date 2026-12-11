@@ -677,3 +677,473 @@ def _kddm_interp(qf, cdf, xd, Ne):
         s = (xd_u[-1] - xd_u[-2]) / (cdf_u[-1] - cdf_u[-2])
         xa[hi] = xd_u[-1] + s * (qf[hi] - cdf_u[-1])
     return xa
+
+
+# ---------------------------------------------------------------------------
+# numba versions of the per-observation LPF kernels (same arithmetic, row by row);
+# used when lpf_update(..., use_numba=True). Results agree with the numpy path to
+# rounding (summation order), so they are opt-in to keep earlier runs reproducible.
+# ---------------------------------------------------------------------------
+import numba as _nb
+
+_TINY = np.finfo(float).tiny
+
+
+@_nb.njit(cache=True)
+def _wkurt_row(d, w, weighted):
+    Ne = d.shape[0]
+    if weighted:
+        V2 = 0.0; V3 = 0.0; V4 = 0.0; m2 = 0.0; m4 = 0.0
+        for j in range(Ne):
+            w2 = w[j] * w[j]
+            V2 += w2; V3 += w2 * w[j]; V4 += w2 * w2
+            d2 = d[j] * d[j]
+            m2 += w[j] * d2; m4 += w[j] * d2 * d2
+    else:
+        V2 = 1.0 / Ne; V3 = V2 / Ne; V4 = V3 / Ne
+        m2 = 0.0; m4 = 0.0
+        for j in range(Ne):
+            d2 = d[j] * d[j]
+            m2 += d2; m4 += d2 * d2
+        m2 /= Ne; m4 /= Ne
+    a1 = 1 - 4 * V2 + 6 * V3 - 3 * V4
+    a2 = 6 * V2 - 6 * V3 - 9 * V2**2 + 9 * V4
+    b1 = V2 - 2 * V3 + V4
+    b2 = 1 - 3 * V2 + 2 * V3 + 3 * V2**2 - 3 * V4
+    det = a1 * b2 - a2 * b1
+    if not (det > 1e-12):
+        return np.nan
+    mu4 = (b2 * m4 - a2 * m2**2) / det
+    mu22 = (-b1 * m4 + a1 * m2**2) / det
+    if not (mu22 > 0):
+        return np.nan
+    return mu4 / mu22 - 3
+
+
+@_nb.njit(cache=True)
+def pf_merge_cf_nb(x, xs, loc, xmpf, var_a, w, xo, nmom, abs_floors=False):
+    '''numba version of pf_merge_cf (same arguments and result).'''
+    Nv, Ne = x.shape
+    out = np.empty((Nv, Ne))
+    xa = np.empty(Ne); z = np.empty(Ne); zn = np.empty(Ne); dxt = np.empty(Ne)
+    for v in range(Nv):
+        L = loc[v]; m = xmpf[v]
+        for j in range(Ne):
+            xa[j] = L * (xs[v, j] - m) + (1 - L) * (x[v, j] - m)
+        mu_p = 0.0
+        for j in range(Ne):
+            mu_p += xa[j]
+        mu_p /= Ne
+        ss = 0.0
+        for j in range(Ne):
+            xa[j] -= mu_p
+            ss += xa[j] * xa[j]
+        sig_p = np.sqrt(ss / (Ne - 1))
+        if abs_floors:
+            tol_p = 1e-12
+            sig_p = max(sig_p, 1e-12)
+            sig_t = np.sqrt(max(var_a[v], 1e-12))
+            gate = 1e-5
+        else:   # relative to the variable's scale (as pf_merge_cf)
+            tol_p = 1e-12 * max(max(abs(m), np.sqrt(max(var_a[v], 0.0))), _TINY)
+            sig_t = np.sqrt(max(var_a[v], 0.0))
+            gate = 1e-5 * sig_p
+        for j in range(Ne):
+            z[j] = xa[j] / sig_p if sig_p > tol_p else 0.0
+        if nmom >= 3:
+            s2 = 0.0; s3 = 0.0; m3t = 0.0; maxz = 0.0; sk = 0.0
+            for j in range(Ne):
+                dxt[j] = xo[v, j] - m
+                w2 = w[v, j] * w[v, j]
+                s2 += w2; s3 += w2 * w[v, j]
+                m3t += w[v, j] * dxt[j] * dxt[j] * dxt[j]
+                az = abs(z[j])
+                if az > maxz:
+                    maxz = az
+                sk += z[j] * z[j] * z[j]
+            if maxz < 1e-6:
+                maxz = 1.0
+            denom3 = 1 - 3 * s2 + 2 * s3
+            if (sig_t > gate) and (denom3 > 1e-4):
+                skew_t = (m3t / denom3) / sig_t**3
+            else:
+                skew_t = 0.0
+            skew_p = sk * Ne / ((Ne - 1) * (Ne - 2))
+            neff = 1.0 / s2
+            dS = skew_t - skew_p
+            dS = dS * dS**2 / (dS**2 + 6.0 / neff + 6.0 / Ne)
+            lim = 2.85 / maxz
+            dS = min(max(dS, -lim), lim)
+            for j in range(Ne):
+                zn[j] = z[j] + (dS / 6) * (z[j] * z[j] - 1)
+            if nmom >= 4:
+                kp = _wkurt_row(xa, xa, False)
+                kt = _wkurt_row(dxt, w[v], True)
+                if not (np.isfinite(kt) and np.isfinite(kp) and sig_t > gate):
+                    kt = 0.0; kp = 0.0
+                dK = kt - kp
+                dK = dK * dK**2 / (dK**2 + 24.0 / neff + 24.0 / Ne)
+                lim = 4.0 / (maxz * maxz)
+                dK = min(max(dK, -lim), lim)
+                for j in range(Ne):
+                    z3 = z[j] * z[j] * z[j]
+                    zn[j] += (dK / 24) * (z3 - 3 * z[j]) - (dS * dS / 36) * (2 * z3 - 5 * z[j])
+            mz = 0.0
+            for j in range(Ne):
+                mz += zn[j]
+            mz /= Ne
+            sz = 0.0
+            for j in range(Ne):
+                zn[j] -= mz
+                sz += zn[j] * zn[j]
+            sz = np.sqrt(sz / (Ne - 1))
+            for j in range(Ne):
+                z[j] = zn[j] / sz if sz > 1e-12 else 0.0
+        for j in range(Ne):
+            val = m + sig_t * z[j]
+            if (not np.isfinite(val)) or sig_p <= tol_p:
+                val = xs[v, j]
+            out[v, j] = val
+    return out
+
+
+@_nb.njit(cache=True, parallel=True)
+def pf_merge_cf_nbp(x, xs, loc, xmpf, var_a, w, xo, nmom, abs_floors=False):
+    '''pf_merge_cf_nb with the rows split across numba threads (prange); same per-row arithmetic, so the
+    result is bit-identical to pf_merge_cf_nb.'''
+    Nv, Ne = x.shape
+    out = np.empty((Nv, Ne))
+    for v in _nb.prange(Nv):
+        xa = np.empty(Ne); z = np.empty(Ne); zn = np.empty(Ne); dxt = np.empty(Ne)
+        L = loc[v]; m = xmpf[v]
+        for j in range(Ne):
+            xa[j] = L * (xs[v, j] - m) + (1 - L) * (x[v, j] - m)
+        mu_p = 0.0
+        for j in range(Ne):
+            mu_p += xa[j]
+        mu_p /= Ne
+        ss = 0.0
+        for j in range(Ne):
+            xa[j] -= mu_p
+            ss += xa[j] * xa[j]
+        sig_p = np.sqrt(ss / (Ne - 1))
+        if abs_floors:
+            tol_p = 1e-12
+            sig_p = max(sig_p, 1e-12)
+            sig_t = np.sqrt(max(var_a[v], 1e-12))
+            gate = 1e-5
+        else:   # relative to the variable's scale (as pf_merge_cf)
+            tol_p = 1e-12 * max(max(abs(m), np.sqrt(max(var_a[v], 0.0))), _TINY)
+            sig_t = np.sqrt(max(var_a[v], 0.0))
+            gate = 1e-5 * sig_p
+        for j in range(Ne):
+            z[j] = xa[j] / sig_p if sig_p > tol_p else 0.0
+        if nmom >= 3:
+            s2 = 0.0; s3 = 0.0; m3t = 0.0; maxz = 0.0; sk = 0.0
+            for j in range(Ne):
+                dxt[j] = xo[v, j] - m
+                w2 = w[v, j] * w[v, j]
+                s2 += w2; s3 += w2 * w[v, j]
+                m3t += w[v, j] * dxt[j] * dxt[j] * dxt[j]
+                az = abs(z[j])
+                if az > maxz:
+                    maxz = az
+                sk += z[j] * z[j] * z[j]
+            if maxz < 1e-6:
+                maxz = 1.0
+            denom3 = 1 - 3 * s2 + 2 * s3
+            if (sig_t > gate) and (denom3 > 1e-4):
+                skew_t = (m3t / denom3) / sig_t**3
+            else:
+                skew_t = 0.0
+            skew_p = sk * Ne / ((Ne - 1) * (Ne - 2))
+            neff = 1.0 / s2
+            dS = skew_t - skew_p
+            dS = dS * dS**2 / (dS**2 + 6.0 / neff + 6.0 / Ne)
+            lim = 2.85 / maxz
+            dS = min(max(dS, -lim), lim)
+            for j in range(Ne):
+                zn[j] = z[j] + (dS / 6) * (z[j] * z[j] - 1)
+            if nmom >= 4:
+                kp = _wkurt_row(xa, xa, False)
+                kt = _wkurt_row(dxt, w[v], True)
+                if not (np.isfinite(kt) and np.isfinite(kp) and sig_t > gate):
+                    kt = 0.0; kp = 0.0
+                dK = kt - kp
+                dK = dK * dK**2 / (dK**2 + 24.0 / neff + 24.0 / Ne)
+                lim = 4.0 / (maxz * maxz)
+                dK = min(max(dK, -lim), lim)
+                for j in range(Ne):
+                    z3 = z[j] * z[j] * z[j]
+                    zn[j] += (dK / 24) * (z3 - 3 * z[j]) - (dS * dS / 36) * (2 * z3 - 5 * z[j])
+            mz = 0.0
+            for j in range(Ne):
+                mz += zn[j]
+            mz /= Ne
+            sz = 0.0
+            for j in range(Ne):
+                zn[j] -= mz
+                sz += zn[j] * zn[j]
+            sz = np.sqrt(sz / (Ne - 1))
+            for j in range(Ne):
+                z[j] = zn[j] / sz if sz > 1e-12 else 0.0
+        for j in range(Ne):
+            val = m + sig_t * z[j]
+            if (not np.isfinite(val)) or sig_p <= tol_p:
+                val = xs[v, j]
+            out[v, j] = val
+    return out
+
+
+@_nb.njit(cache=True, parallel=True)
+def pf_merge_cf_rows_nbp(zt, zo, r, ind, loc, xmpf, var_a, w, nmom, abs_floors=False):
+    '''pf_merge_cf_nbp on rows r of the full arrays, in place: x = zt[r], xs = zo[r][:, ind], xo = zo[r]; loc, xmpf,
+    var_a, w per row of r. Same per-row arithmetic as pf_merge_cf_nb without the row copies (bit-identical).'''
+    Ne = zt.shape[1]
+    for a in _nb.prange(r.shape[0]):
+        rv = r[a]
+        xa = np.empty(Ne); z = np.empty(Ne); zn = np.empty(Ne); dxt = np.empty(Ne)
+        L = loc[a]; m = xmpf[a]
+        for j in range(Ne):
+            xa[j] = L * (zo[rv, ind[j]] - m) + (1 - L) * (zt[rv, j] - m)
+        mu_p = 0.0
+        for j in range(Ne):
+            mu_p += xa[j]
+        mu_p /= Ne
+        ss = 0.0
+        for j in range(Ne):
+            xa[j] -= mu_p
+            ss += xa[j] * xa[j]
+        sig_p = np.sqrt(ss / (Ne - 1))
+        if abs_floors:
+            tol_p = 1e-12
+            sig_p = max(sig_p, 1e-12)
+            sig_t = np.sqrt(max(var_a[a], 1e-12))
+            gate = 1e-5
+        else:   # relative to the variable's scale (as pf_merge_cf)
+            tol_p = 1e-12 * max(max(abs(m), np.sqrt(max(var_a[a], 0.0))), _TINY)
+            sig_t = np.sqrt(max(var_a[a], 0.0))
+            gate = 1e-5 * sig_p
+        for j in range(Ne):
+            z[j] = xa[j] / sig_p if sig_p > tol_p else 0.0
+        if nmom >= 3:
+            s2 = 0.0; s3 = 0.0; m3t = 0.0; maxz = 0.0; sk = 0.0
+            for j in range(Ne):
+                dxt[j] = zo[rv, j] - m
+                w2 = w[a, j] * w[a, j]
+                s2 += w2; s3 += w2 * w[a, j]
+                m3t += w[a, j] * dxt[j] * dxt[j] * dxt[j]
+                az = abs(z[j])
+                if az > maxz:
+                    maxz = az
+                sk += z[j] * z[j] * z[j]
+            if maxz < 1e-6:
+                maxz = 1.0
+            denom3 = 1 - 3 * s2 + 2 * s3
+            if (sig_t > gate) and (denom3 > 1e-4):
+                skew_t = (m3t / denom3) / sig_t**3
+            else:
+                skew_t = 0.0
+            skew_p = sk * Ne / ((Ne - 1) * (Ne - 2))
+            neff = 1.0 / s2
+            dS = skew_t - skew_p
+            dS = dS * dS**2 / (dS**2 + 6.0 / neff + 6.0 / Ne)
+            lim = 2.85 / maxz
+            dS = min(max(dS, -lim), lim)
+            for j in range(Ne):
+                zn[j] = z[j] + (dS / 6) * (z[j] * z[j] - 1)
+            if nmom >= 4:
+                kp = _wkurt_row(xa, xa, False)
+                kt = _wkurt_row(dxt, w[a], True)
+                if not (np.isfinite(kt) and np.isfinite(kp) and sig_t > gate):
+                    kt = 0.0; kp = 0.0
+                dK = kt - kp
+                dK = dK * dK**2 / (dK**2 + 24.0 / neff + 24.0 / Ne)
+                lim = 4.0 / (maxz * maxz)
+                dK = min(max(dK, -lim), lim)
+                for j in range(Ne):
+                    z3 = z[j] * z[j] * z[j]
+                    zn[j] += (dK / 24) * (z3 - 3 * z[j]) - (dS * dS / 36) * (2 * z3 - 5 * z[j])
+            mz = 0.0
+            for j in range(Ne):
+                mz += zn[j]
+            mz /= Ne
+            sz = 0.0
+            for j in range(Ne):
+                zn[j] -= mz
+                sz += zn[j] * zn[j]
+            sz = np.sqrt(sz / (Ne - 1))
+            for j in range(Ne):
+                z[j] = zn[j] / sz if sz > 1e-12 else 0.0
+        for j in range(Ne):
+            val = m + sig_t * z[j]
+            if (not np.isfinite(val)) or sig_p <= tol_p:
+                val = zo[rv, ind[j]]
+            zt[rv, j] = val
+
+
+@_nb.njit(cache=True)
+def lpf_obs_weights_nb(lw, term, beta, zo):
+    '''In place: lw -= term, then each row shifted so its minimum is 0. Returns the
+    tempered normalized weights omega = exp(-lw*beta), the weighted means zm and the
+    bias-corrected weighted variances zv (0 where undefined) of zo.'''
+    Nv, Ne = lw.shape
+    omega = np.empty((Nv, Ne)); zm = np.empty(Nv); zv = np.empty(Nv)
+    for v in range(Nv):
+        mn = np.inf
+        for j in range(Ne):
+            lw[v, j] -= term[v, j]
+            if lw[v, j] < mn:
+                mn = lw[v, j]
+        tot = 0.0
+        for j in range(Ne):
+            lw[v, j] -= mn
+            omega[v, j] = np.exp(-lw[v, j] * beta[v])
+            tot += omega[v, j]
+        m = 0.0; s2 = 0.0
+        for j in range(Ne):
+            omega[v, j] /= tot
+            m += omega[v, j] * zo[v, j]
+            s2 += omega[v, j] * omega[v, j]
+        var = 0.0
+        for j in range(Ne):
+            var += omega[v, j] * (zo[v, j] - m) ** 2
+        zm[v] = m
+        den = 1 - s2
+        zv[v] = var / den if (den != 0 and np.isfinite(var / den)) else 0.0
+    return omega, zm, zv
+
+
+@_nb.njit(cache=True, parallel=True)
+def lpf_obs_weights_nbp(lw, term, beta, zo):
+    '''lpf_obs_weights_nb with the rows split across numba threads (prange; bit-identical). In place: lw -= term, then each row shifted so its minimum is 0. Returns the
+    tempered normalized weights omega = exp(-lw*beta), the weighted means zm and the
+    bias-corrected weighted variances zv (0 where undefined) of zo.'''
+    Nv, Ne = lw.shape
+    omega = np.empty((Nv, Ne)); zm = np.empty(Nv); zv = np.empty(Nv)
+    for v in _nb.prange(Nv):
+        mn = np.inf
+        for j in range(Ne):
+            lw[v, j] -= term[v, j]
+            if lw[v, j] < mn:
+                mn = lw[v, j]
+        tot = 0.0
+        for j in range(Ne):
+            lw[v, j] -= mn
+            omega[v, j] = np.exp(-lw[v, j] * beta[v])
+            tot += omega[v, j]
+        m = 0.0; s2 = 0.0
+        for j in range(Ne):
+            omega[v, j] /= tot
+            m += omega[v, j] * zo[v, j]
+            s2 += omega[v, j] * omega[v, j]
+        var = 0.0
+        for j in range(Ne):
+            var += omega[v, j] * (zo[v, j] - m) ** 2
+        zm[v] = m
+        den = 1 - s2
+        zv[v] = var / den if (den != 0 and np.isfinite(var / den)) else 0.0
+    return omega, zm, zv
+
+
+
+@_nb.njit(cache=True, parallel=True)
+def lpf_sparse_acc_nb(lw, r, cr, wo, eps):
+    """Sparse LPF pass, accumulation step for one observation (opt-in fast_sparse): lw[r] -= term (term = log(cr * (Ne wo - 1) + 1 + eps), computed here), then each of
+    those rows shifted so its minimum is 0. Rows split across numba threads. Same as the numpy lines to rounding."""
+    Ne = lw.shape[1]
+    for a in _nb.prange(r.shape[0]):
+        v = r[a]
+        mn = np.inf
+        for j in range(Ne):
+            lw[v, j] -= np.log(cr[a] * (Ne * wo[j] - 1) + 1 + eps)
+            if lw[v, j] < mn:
+                mn = lw[v, j]
+        for j in range(Ne):
+            lw[v, j] -= mn
+
+
+@_nb.njit(cache=True, parallel=True)
+def lpf_sparse_obs_nb(lw, r, cr, wo, eps, beta, zo):
+    """Sparse LPF pass, update step for one observation (opt-in fast_sparse): lpf_sparse_acc_nb on rows r, then the
+    tempered normalized weights om (len(r), Ne), weighted means zm and bias-corrected weighted variances zv (0 where
+    undefined) of zo[r]. Rows split across numba threads. Same as the numpy lines of _lpf_sparse_pass to rounding."""
+    Ne = lw.shape[1]
+    nr = r.shape[0]
+    om = np.empty((nr, Ne)); zm = np.empty(nr); zv = np.empty(nr)
+    for a in _nb.prange(nr):
+        v = r[a]
+        mn = np.inf
+        for j in range(Ne):
+            lw[v, j] -= np.log(cr[a] * (Ne * wo[j] - 1) + 1 + eps)
+            if lw[v, j] < mn:
+                mn = lw[v, j]
+        tot = 0.0
+        for j in range(Ne):
+            lw[v, j] -= mn
+            om[a, j] = np.exp(-lw[v, j] * beta[v])
+            tot += om[a, j]
+        m = 0.0; s2 = 0.0
+        for j in range(Ne):
+            om[a, j] /= tot
+            m += om[a, j] * zo[v, j]
+            s2 += om[a, j] * om[a, j]
+        var = 0.0
+        for j in range(Ne):
+            var += om[a, j] * (zo[v, j] - m) ** 2
+        zm[a] = m
+        den = 1 - s2
+        zv[a] = var / den if (den != 0 and np.isfinite(var / den)) else 0.0
+    return om, zm, zv
+
+
+@_nb.njit(cache=True)
+def _sys_draw_nb(w, u0):
+    """systematic_sampling, deterministic part before the permutation: draws, the slots kept, the extra copies."""
+    Ne = w.shape[0]
+    cw = np.cumsum(w)
+    cw[-1] = 1.01
+    u = (u0 + np.arange(Ne)) / Ne
+    draw = np.searchsorted(cw, u, side='right')
+    seen = np.zeros(Ne, dtype=np.bool_)
+    first = np.zeros(Ne, dtype=np.bool_)
+    for k in range(Ne):
+        if not seen[draw[k]]:
+            seen[draw[k]] = True
+            first[k] = True
+    ind = np.zeros(Ne, dtype=np.int64)
+    n_extra = 0
+    for k in range(Ne):
+        if seen[k]:
+            ind[k] = k
+        if not first[k]:
+            n_extra += 1
+    extra = np.empty(n_extra, dtype=np.int64)
+    e = 0
+    for k in range(Ne):
+        if not first[k]:
+            extra[e] = draw[k]; e += 1
+    return ind, seen, extra
+
+
+@_nb.njit(cache=True)
+def _sys_fill_nb(ind, seen, extra, perm):
+    e = 0
+    for k in range(ind.shape[0]):
+        if not seen[k]:
+            ind[k] = extra[perm[e]]; e += 1
+    return ind
+
+
+def systematic_sampling_nb(w, rng):
+    """systematic_sampling with the loops in numba; the same random draws (rng.random, then rng.permutation of the
+    extra copies) and integer arithmetic, so the same indices."""
+    ind, seen, extra = _sys_draw_nb(np.ascontiguousarray(w, dtype=np.float64), rng.random())
+    return _sys_fill_nb(ind, seen, extra, rng.permutation(len(extra)))
+
+def lpf_kernels():
+    """(weights, CF merge) numba kernels for the LPF update: the prange versions when numba runs with more than
+    one thread (NUMBA_NUM_THREADS / numba.set_num_threads), else the serial ones. Both give the same result."""
+    if _nb.get_num_threads() > 1:
+        return lpf_obs_weights_nbp, pf_merge_cf_nbp
+    return lpf_obs_weights_nb, pf_merge_cf_nb
