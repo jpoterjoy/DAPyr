@@ -130,7 +130,8 @@ class TestDA(unittest.TestCase):
             min_res = 0.0
             xa, e_flag = dap.DA.lpf_update(xf, xf, Y[:, None], H, C, N_eff*Ne,
                                            min_res, maxiter, kddm_flag, e_flag, qcpass, L,
-                                           rng = np.random.default_rng(10))
+                                           rng = np.random.default_rng(10),
+                                           resample_neff = 0.98)  # stored reference predates the 1.0 default
             print('marker')
             self.assertTrue(np.allclose(xa_true, xa))
       @pytest.mark.filterwarnings("ignore:No observations")
