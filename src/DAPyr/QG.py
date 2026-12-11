@@ -1,6 +1,6 @@
 '''Two-layer quasi-geostrophic (QG) model and QG observation operators (model_flag 3).
 
-QG model and wind observation operator adapted from Leah White, DA_EnsembleExpansion (branch ref/DAPyr_QG, 7c0acb6).
+QG model and wind observation operator adapted from Leah White, DA_EnsembleExpansion (branch ref/DAPyr_QG, 7c0acb6), with help from Quentin Simmons.
 
 The model is the two-layer QG model of pyqg-jax (QGModel with an AB3 stepper). The
 state vector is the potential vorticity q of both layers, flattened in the
