@@ -26,6 +26,11 @@ dependencies = [
   "numba >=0.60.0",
   "numbalsoda >= 0.3.4"
 ]
+[project.optional-dependencies]
+qg = [
+  "jax",
+  "pyqg-jax"
+]
 [project.urls]
 Homepage = "https://github.com/nikolaitM/DApyr"
 Documentation = "https://dapyr.readthedocs.io/en/latest/"

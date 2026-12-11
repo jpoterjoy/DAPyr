@@ -13,6 +13,7 @@ from . import MISC
 from . import DA
 from . import OBS_ERRORS
 from . import INFLATION
+from . import QG
 import xarray as xr
 from . import Exceptions as dapExceptions
 import pickle
@@ -113,6 +114,8 @@ class Expt:
                   rng = np.random.default_rng(seed)
             else:
                   rng = np.random.default_rng()
+            if self.getParam('model_flag') == 3:
+                  return self._spinup_qg(Ne, T, tau, rng)
             xt_0 = 3*np.sin(np.arange(Nx)/(6*2*np.pi))
             xt_0, model_error = MODELS.model(xt_0, dt, 100, funcptr)
 
@@ -169,6 +172,33 @@ class Expt:
 
             return xf_0, xt, Y
 
+      def _spinup_qg(self, Ne, T, tau, rng):
+            '''QG (model_flag 3): truth and members from independent random initial PV fields
+            (jax keys drawn from rng, i.e. from the experiment seed), each spun up by qg_spinup
+            model steps; truth cycled every tau steps; synthetic observations.'''
+            qg = self.modelParams['rhs']
+            spinup = int(self.getParam('qg_spinup'))
+            xt_0, xf_0 = qg.init_condition(rng, Ne)
+            xt_0, model_error = qg.forecast(xt_0, spinup)
+            if model_error != 0:
+                  warnings.warn('Model integration failed.')
+                  self.modExpt({'status': 'init model error'})
+            xf_0, model_errors = qg.forecast(xf_0, spinup)
+            if np.any(model_errors != 0):
+                  warnings.warn('Model integration failed.')
+                  self.modExpt({'status': 'init model error'})
+            xt = np.zeros((qg.Nx, T))
+            xt[:, 0] = xt_0
+            for t in range(T-1):
+                  xt[:, t+1], model_error = qg.forecast(xt[:, t], tau)
+                  if model_error != 0:
+                        warnings.warn('Model integration failed.')
+                        self.modExpt({'status': 'init model error'})
+            Y_perf = _make_obs_operator(self)(xt)[:, :, np.newaxis]
+            Y = Y_perf + OBS_ERRORS.sample_errors(Y_perf, self.getParam('true_obs_err_dist'),
+                                                  self.getParam('true_obs_err_params'), rng)
+            return xf_0, xt, Y
+
       def _configModel(self):
             model_flag = self.getParam('model_flag')
             match model_flag:
@@ -181,13 +211,32 @@ class Expt:
                   case 2: #Lorenz 05
                         self.modelParams['rhs'] = MODELS.make_rhs_l05(self.modelParams['model_params'])
                         self.modelParams['Nx'] = 480
+                  case 3: #Two-layer QG (pyqg-jax); 'rhs' holds the QG model object, rebuilt like the cfuncs
+                        self.modelParams['rhs'] = QG.QGModel(self.modelParams['model_params'], self.basicParams['dt'])
+                        self.modelParams['Nx'] = self.modelParams['rhs'].Nx
+                        self.modelParams['funcptr'] = None
+                        return
             self.modelParams['funcptr'] = self.modelParams['rhs'].address
       
       def _configObs(self):
             #Extra Observation stuff
             Nx = self.modelParams['Nx']
-            H = np.eye(Nx) #Linear Measurement Operator
-            H = H[self.obsParams['obb']:Nx-self.obsParams['obb']:self.obsParams['obf'], :]
+            qg_flag = self.modelParams['model_flag'] == 3
+            if qg_flag:
+                  # QG: obs at every obf_x/obf_y-th grid point of the layers in obs_layers (obf, obb unused).
+                  # h_flag 0-2: H is the measurement operator on q; h_flag 3 (winds): H only locates each
+                  # u/v ob at its grid point (localization), h(x) is the wind operator.
+                  qg = self.modelParams['rhs']
+                  points = QG.obs_points(qg.shape, self.obsParams['obs_layers'], self.obsParams['obf_x'], self.obsParams['obf_y'])
+                  if self.obsParams['h_flag'] == 3:
+                        points = np.tile(points, len(self.obsParams['obs_vars']))
+                  H = np.zeros((len(points), Nx))
+                  H[np.arange(len(points)), points] = 1.0
+            else:
+                  if self.obsParams['h_flag'] == 3:
+                        raise ValueError('h_flag 3 (QG winds) requires model_flag 3 (QG)')
+                  H = np.eye(Nx) #Linear Measurement Operator
+                  H = H[self.obsParams['obb']:Nx-self.obsParams['obb']:self.obsParams['obf'], :]
             self.obsParams['H'] = H
             Ny = len(H)
             self.obsParams['Ny'] = Ny
@@ -198,6 +247,15 @@ class Expt:
                   self.obsParams['var_infs'] = np.ones((Nx,))*init_infs
                   self.obsParams['var_infs_y'] = np.ones((Ny,))*init_infs
             #Create localization matrices
+            if qg_flag:
+                  # Localization rows of the obs points only (H C without the Nx x Nx matrix)
+                  if self.obsParams['localize'] == 1:
+                        self.obsParams['C'] = QG.localization_rows(points, qg.shape, self.obsParams['roi_x'],
+                                                                   self.obsParams['roi_y'], self.obsParams['roi_z'],
+                                                                   qg.dx, qg.dy, qg.dz)
+                  else:
+                        self.obsParams['C'] = np.ones((Ny, Nx))
+                  return
             if self.obsParams['localize']==1:
                   C = MISC.create_periodic(self.obsParams['roi'], Nx, 1/Nx)
                   #C_kf = MISC.create_periodic(self.obsParams['roi_kf'], Nx, 1/Nx)
@@ -265,6 +323,8 @@ class Expt:
                         self.basicParams['dt'] = 0.05
                   case 2: #L05
                         self.basicParams['dt'] = 0.05
+                  case 3: #QG (seconds)
+                        self.basicParams['dt'] = 14400
                   case _: #None Case
                         self.basicParams['dt'] = 0.01
             self.basicParams['Ne'] = 10
@@ -276,9 +336,18 @@ class Expt:
             self.obsParams['tau'] = 1     #Model steps between observations
             self.obsParams['obf'] = 1   #Observation spatial frequency: spacing between variables
             self.obsParams['obb'] = 0   #Observation buffer: number of variables to skip when generating obs
+            #QG (model_flag 3) observation network
+            self.obsParams['obf_x'] = 1   #Observe every obf_x-th grid point in x
+            self.obsParams['obf_y'] = 1   #Observe every obf_y-th grid point in y
+            self.obsParams['obs_layers'] = (0, 1)   #Observed layers (0 upper, 1 lower)
+            self.obsParams['obs_vars'] = ('u', 'v') #Wind components observed with h_flag 3
+            self.obsParams['include_background'] = True #h_flag 3: u includes the background flow U of each layer
             #Localization
             self.obsParams['localize'] = 1
             self.obsParams['roi'] = 0.005
+            self.obsParams['roi_x'] = 10000.0 #QG: Gaussian localization radii (m) in x, y and between layers
+            self.obsParams['roi_y'] = 10000.0
+            self.obsParams['roi_z'] = 150.0
             #EnKF Parameters
             self.obsParams['inf_flag'] = 0 #Default No Inflation
             self.obsParams['gamma'] = 0.30
@@ -315,6 +384,7 @@ class Expt:
                       'l05_F':15, 'l05_Fe':15,
                       'l05_K':32, 'l05_I':12, 
                       'l05_b':10.0, 'l05_c':2.5}
+            params.update(QG.DEFAULT_PARAMS) #Two-layer QG (model_flag 3), see QG.py
             self.modelParams['model_params'] = params
       def _initMisc(self):
             #Output Parameters
@@ -415,6 +485,7 @@ class Expt:
                   0: Lorenz 1963 (Nx = 3)
                   1: Lorenz 1996 (Nx = 40)
                   2: Lorenz 2005 (Nx  = 480)
+                  3: Two-layer QG, pyqg-jax (Nx = 2*qg_nx*qg_ny; needs jax, pyqg-jax)
             Nx: {self.modelParams['Nx']} # The number of state variables
             
             params: {self.modelParams['model_params']} # Parameters to tune each forecast model
@@ -422,6 +493,7 @@ class Expt:
                   Lorenz 1963: [s, r, b]
                   Lorenz 1996: [F]
                   Lorenz 2005: [l05_F, l05_Fe, l05_K, l05_I, l05_b, l05_c]
+                  QG: [qg_nx, qg_ny, qg_L, qg_W, qg_rek, qg_filterfac, qg_f, qg_g, qg_beta, qg_rd, qg_delta, qg_H1, qg_U1, qg_U2, qg_precision, qg_spinup]
 
             ------------------------
             Observation Information
@@ -430,11 +502,14 @@ class Expt:
                   0: Linear (x)
                   1: Quadratic (x^2)
                   2: Lognormal (log(abs(x)))
+                  3: QG winds (u, v from q; model_flag 3 only)
             tau: {self.obsParams['tau']} # Number of model time steps between data assimilation cycles
             obb: {self.obsParams['obb']} # Observation buffer: number of variables to skip when generating obs
             obf: {self.obsParams['obf']} # Observation spatial frequency: spacing between variables
-            Ny: {self.obsParams['Ny']} # Number of observations to assimilate each cycle
-            obf: {self.obsParams['obf']} # Observation spatial frequency: spacing between variables
+            obf_x, obf_y: {self.getParam('obf_x')}, {self.getParam('obf_y')} # QG: observe every obf_x-th (obf_y-th) grid point in x (y)
+            obs_layers: {self.getParam('obs_layers')} # QG: observed layers
+            obs_vars: {self.getParam('obs_vars')} # QG h_flag 3: observed wind components
+            include_background: {self.getParam('include_background')} # QG h_flag 3: add background flow U to u
             Ny: {self.obsParams['Ny']} # Number of observations to assimilate each cycle
             true_obs_err_dist: {self.obsParams['true_obs_err_dist']} # Form of observation error distribution used to generate synthetic observations
             true_obs_err_params: {self.obsParams['true_obs_err_params']} # Parameters for distribution specified by true_obs_err_dist
@@ -453,6 +528,7 @@ class Expt:
                   0: Off
                   1: On
             roi: {self.getParam('roi')} # Localization Radius
+            roi_x, roi_y, roi_z: {self.getParam('roi_x')}, {self.getParam('roi_y')}, {self.getParam('roi_z')} # QG: Gaussian localization radii (m) in x, y and between layers
             -----Kalman Filter (EnSRF)-----
             inf_flag: {self.getParam('inf_flag')} # Inflation Method
                   0: No Inflation
@@ -638,6 +714,9 @@ class Expt:
                   raise dapExceptions.MismatchTimeSteps(T1, T2)
             elif (obf1 != obf2) or (obb1 != obb2):
                   raise dapExceptions.MismatchObs(obf1, obf2)
+            elif self.getParam('model_flag') == 3 and any(
+                  self.getParam(k) != expt.getParam(k) for k in ('obf_x', 'obf_y', 'obs_layers', 'obs_vars', 'include_background')):
+                  raise dapExceptions.MismatchObs(self.getParam('Ny'), expt.getParam('Ny'))
             elif Ne1 > Ne2:
                   raise dapExceptions.MismatchEnsSize(Ne1, Ne2)
             elif h_flag1 != h_flag2:
@@ -685,7 +764,7 @@ def loadParamFile(filename : str):
       params = {}
       model_param_list = ['s', 'b', 'r', 'F', 
                           'l05_F', 'l05_Fe', 'l05_K', 'l05_I',
-                          'l05_b', 'l05_c']
+                          'l05_b', 'l05_c'] + list(QG.DEFAULT_PARAMS)
       for s in filtered:
             if s == '':
                   continue
@@ -962,6 +1041,26 @@ def copyExpt(expt: Expt):
       return copy.deepcopy(expt)
 
 
+def _make_obs_operator(expt: Expt):
+      '''h(x) of the experiment's observation network as a callable on (Nx,) or (Nx, Ne) states.'''
+      H = expt.getParam('H')
+      h_flag = expt.getParam('h_flag')
+      match h_flag:
+            case 0:
+                  return lambda xx: np.matmul(H, xx)
+            case 1:
+                  return lambda xx: np.matmul(H, np.square(xx))
+            case 2:
+                  return lambda xx: np.matmul(H, np.log(np.abs(xx)))
+            case 3:
+                  if expt.getParam('model_flag') != 3:
+                        raise ValueError('h_flag 3 (QG winds) requires model_flag 3 (QG)')
+                  points = np.flatnonzero(H.any(axis=0)) # unique obs points, sorted like QG.obs_points
+                  return expt.modelParams['rhs'].wind_operator(points, expt.getParam('obs_vars'),
+                                                               expt.getParam('include_background'))
+            case _:
+                  raise ValueError(f'Invalid Option Selected for Measurement Operator h: {h_flag}')
+
 def runDA(expt: Expt, maxT : int = None):
       '''Run an experiment using its stored configurations
       
@@ -1064,8 +1163,20 @@ def runDA(expt: Expt, maxT : int = None):
       #Open pool      
       #TODO Add exception handling in case function fails, 
       # make sure all the resources are released!
-      pool = mp.get_context('fork').Pool(numPool)
-      pfunc = partial(MODELS.model, dt = dt, T = tau, funcptr = funcptr)
+      model_flag = expt.getParam('model_flag')
+      if model_flag == 3:
+            # QG: batched jax forecasts in this process (no fork pool: jax is multithreaded)
+            pool = None
+            qg = expt.getParam('rhs')
+            def ens_forecast(xx, steps):
+                  return qg.forecast(xx, steps)
+      else:
+            pool = mp.get_context('fork').Pool(numPool)
+            def ens_forecast(xx, steps):
+                  pool_results = pool.map(partial(MODELS.model, dt = dt, T = steps, funcptr = funcptr),
+                                          [xx[:, i] for i in range(Ne)])
+                  return (np.stack([x for x, _ in pool_results], axis = -1),
+                          np.array([y for _, y in pool_results]))
 
       #Misc Parameters
       doSV = expt.getParam('doSV')
@@ -1094,11 +1205,12 @@ def runDA(expt: Expt, maxT : int = None):
             if storeCovar != 0:
                   sv_covar = {'Xa': (['t', 'Nx','mem'], np.zeros((sv_t, Nx, Ne))*np.nan), 
                                             'Xf': (['t', 'Nx','mem'], np.zeros((sv_t, Nx, Ne))*np.nan)}
-            svpfunc = partial(MODELS.model, dt = dt, T = forecastSV, funcptr = funcptr)
 
       # Time Loop
       xf_0, xt, Y = expt.getStates()
       xf = copy.deepcopy(xf_0)
+
+      obs_operator = _make_obs_operator(expt)
 
       # Retrieve likelihood function (for use with LPF only)
       L = OBS_ERRORS.get_likelihood(assumed_obs_err_dist, assumed_obs_err_params)
@@ -1110,14 +1222,6 @@ def runDA(expt: Expt, maxT : int = None):
             spread[t, 0] = np.sqrt(np.mean(np.sum((xf - xm)**2, axis = -1)/(Ne - 1)))
             if saveForecastEns:
                   x_fore_ens[:, :, t] = xf
-            def obs_operator(xx):
-                  match h_flag:
-                        case 0:
-                              return np.matmul(H, xx)
-                        case 1:
-                              return np.matmul(H, np.square(xx))
-                        case 2:
-                              return np.matmul(H, np.log(np.abs(xx)))
             hx = obs_operator(xf)
 
             hxm = np.mean(hx, axis = -1)[:, None]
@@ -1154,7 +1258,7 @@ def runDA(expt: Expt, maxT : int = None):
                         xa = xf
 
             if e_flag != 0:
-                  pool.close()
+                  if pool is not None: pool.close()
                   expt.modExpt({'status': 'run DA error'})
                   return expt.getParam('status')
             
@@ -1169,11 +1273,9 @@ def runDA(expt: Expt, maxT : int = None):
             if doSV == 1 and t % stepSV == 0:
                   #Run SV calculation  
                   #xf_sv= np.stack(pool.map(svpfunc, [xa[:, i] for i in range(Ne)]), axis = -1)
-                  pool_results  = pool.map(svpfunc, [xa[:, i] for i in range(Ne)])
-                  xf_sv = np.stack([x for x, _ in pool_results], axis = -1)
-                  model_errors = np.array([y for _, y in pool_results])
+                  xf_sv, model_errors = ens_forecast(xa, forecastSV)
                   if np.any(model_errors != 0):
-                        pool.close()
+                        if pool is not None: pool.close()
                         warnings.warn('Model integration failed at time T = {}. Terminating Experiment'.format(t))
                         expt.modExpt({'status': 'run model error'})
                         return expt.getParam('status')
@@ -1190,11 +1292,9 @@ def runDA(expt: Expt, maxT : int = None):
             #Model integrate forward
             #Multiprocessing
             #xf = np.stack(pool.map(pfunc, [xa[:, i] for i in range(Ne)]), axis = -1)
-            pool_results  = pool.map(pfunc, [xa[:, i] for i in range(Ne)])
-            xf = np.stack([x for x, _ in pool_results], axis = -1)
-            model_errors = np.array([y for _, y in pool_results])
+            xf, model_errors = ens_forecast(xa, tau)
             if np.any(model_errors != 0):
-                  pool.close()
+                  if pool is not None: pool.close()
                   warnings.warn('Model integration failed at time T = {}. Terminating Experiment'.format(t))
                   expt.modExpt({'status': 'run model error'})
                   return expt.getParam('status')
@@ -1208,7 +1308,7 @@ def runDA(expt: Expt, maxT : int = None):
             #           expt.modExpt({'status': 'run model error'})
             #           return expt.getParam('status')
 
-      pool.close()
+      if pool is not None: pool.close()
       # Save everything into a nice xarray format if SV calculations are on
       if doSV == 1:
             #Save everything into a netCDF here

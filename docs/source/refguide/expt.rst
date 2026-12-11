@@ -55,6 +55,7 @@ The *obsParams* attribute stores all parameters relating to the observations to 
                | 0: Linear (Hx = x) 
                | 1: Quadratic (Hx = x^2)
                | 2: Logarithmic (Hx = log(abs(x)))
+               | 3: QG winds (u, v computed from the PV state; `model_flag` 3 only)
    * - `tau`
      - 1
      - Number of cycles between data assimilation cycles
@@ -64,12 +65,27 @@ The *obsParams* attribute stores all parameters relating to the observations to 
    * - `obb`
      - 0
      - Observation buffer. Initial number of observations to skip, used to simulate large spatial gaps in observation coverage.
+   * - `obf_x`, `obf_y`
+     - 1, 1
+     - QG (`model_flag` 3): observe every `obf_x`-th / `obf_y`-th grid point in x / y (`obf`, `obb` are not used)
+   * - `obs_layers`
+     - (0, 1)
+     - QG: observed layers (0 upper, 1 lower)
+   * - `obs_vars`
+     - ('u', 'v')
+     - QG, `h_flag` 3: observed wind components (observations ordered component-major)
+   * - `include_background`
+     - True
+     - QG, `h_flag` 3: add the background flow U of each layer to u
    * - `localize`
      - 1
      - Whether to turn on localization. 0 is off, 1 is on.
    * - `roi`
      - 0.005
      - Localization radius of influence
+   * - `roi_x`, `roi_y`, `roi_z`
+     - 10000, 10000, 150
+     - QG: Gaussian localization radii (m) in x, y (periodic) and between layers (layer distance = mean layer thickness)
    * - `true_obs_err_dist`
      - 0
      - Flag to select observation error distribution to generate observations with (see :doc:`sample_errors <../refguide/obserrs>` )
@@ -169,6 +185,7 @@ The *modelParams* attribute stores parameters configuring the chosen model for t
          | 0 : Lorenz (1963)
          | 1 : Lorenz (1996)
          | 2 : Lorenz (2005)
+         | 3 : Two-layer quasi-geostrophic model (pyqg-jax; optional dependencies, ``pip install "DAPyr[qg]"``). Default `dt` 14400 s.
    * - `model_params`
      - See :ref:`Model Parameters <modelparams>`
      - Configuration of parameters that drive each Lorenz model.
@@ -213,6 +230,18 @@ The *modelParams* attribute stores parameters configuring the chosen model for t
    * - 
      - l05_c
      - 2.5
+   * - QG
+     - qg_nx, qg_ny, qg_L, qg_W
+     - 64, None (= qg_nx), 1e6, None (= qg_L)
+   * - 
+     - qg_rek, qg_filterfac, qg_f, qg_g, qg_beta
+     - 5.787e-7, 23.6, None, 9.81, 1.5e-11
+   * - 
+     - qg_rd, qg_delta, qg_H1, qg_U1, qg_U2
+     - 15000, 0.25, 500, 0.025, 0.0
+   * - 
+     - qg_precision, qg_spinup
+     - 'double', 7500 (model steps from the random initial PV fields; truth and members spun up independently)
 
 miscParams
 ^^^^^^^^^^^
