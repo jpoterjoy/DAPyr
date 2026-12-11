@@ -220,14 +220,19 @@ def obs_points(shape, obs_layers=(0, 1), obf_x: int = 1, obf_y: int = 1) -> np.n
 
 
 def localization_rows(points, shape, roi_x: float, roi_y: float, roi_z: float,
-                      dx: float, dy: float, dz: float) -> np.ndarray:
+                      dx: float, dy: float, dz: float, loc_fn: str = 'gauss') -> np.ndarray:
       '''Localization weights between grid points and every state variable.
 
-      Gaussian in the periodic horizontal distances and the vertical distance
-      dz*|layer difference|, with radii roi_x, roi_y, roi_z (same units as dx, dy, dz):
-            rho = exp(-0.5*((Dx/roi_x)**2 + (Dy/roi_y)**2 + (Dz/roi_z)**2)).
-      Row i equals row points[i] of the Nx x Nx matrix kron(B_z, B_h) of the source code
-      (periodic anisotropic 3-D Gaussian), computed in float64 without forming that matrix.
+      Distances: periodic horizontal Dx, Dy and vertical Dz = dz*|layer difference|
+      (same units as dx, dy, dz), scaled by roi_x, roi_y, roi_z:
+            r = sqrt((Dx/roi_x)**2 + (Dy/roi_y)**2 + (Dz/roi_z)**2).
+      loc_fn 'gauss' (default): rho = exp(-r**2/2), i.e. roi_* are Gaussian standard
+      deviations. Row i equals row points[i] of the Nx x Nx matrix kron(B_z, B_h) of the
+      source code (periodic anisotropic 3-D Gaussian), computed in float64 without forming
+      that matrix.
+      loc_fn 'gc': rho = MISC.gaspari_cohn(r, 1), i.e. roi_* are Gaspari-Cohn half-widths
+      (rho = 0 beyond r = 2, i.e. beyond 2*roi_x along x). The Gaussian with the same
+      curvature at 0 has standard deviation roi*sqrt(3/10).
 
       Returns
       -------
@@ -242,6 +247,12 @@ def localization_rows(points, shape, roi_x: float, roi_y: float, roi_z: float,
       ddy = np.abs(np.arange(ny)[None, :] - j[:, None])
       ddy = dy*np.minimum(ddy, ny - ddy)
       ddz = dz*np.abs(np.arange(nz)[None, :] - k[:, None])
+      if loc_fn == 'gc':
+            from .MISC import gaspari_cohn
+            r2 = ((ddz/roi_z)**2)[:, :, None, None] + ((ddy/roi_y)**2)[:, None, :, None] + ((ddx/roi_x)**2)[:, None, None, :]
+            return gaspari_cohn(np.sqrt(r2), 1.0).reshape(len(points), nz*ny*nx)
+      if loc_fn != 'gauss':
+            raise ValueError(f"loc_fn must be 'gauss' or 'gc', got {loc_fn}")
       wx = np.exp(-0.5*(ddx/roi_x)**2)  # (Np, nx)
       wy = np.exp(-0.5*(ddy/roi_y)**2)  # (Np, ny)
       wz = np.exp(-0.5*(ddz/roi_z)**2)  # (Np, nz)

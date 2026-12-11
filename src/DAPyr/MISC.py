@@ -17,14 +17,64 @@ def calc_SV(xa, xf):
       return SVi, SVe, energy, vals
 
 
-def create_periodic(sigma, m, dx):
+def gaspari_cohn(z, c):
+      '''Gaspari & Cohn (1999) compactly supported 5th-order piecewise rational
+      correlation function, eq. (4.10), with half-width c (support 2c). Same
+      definition as DART's comp_cov_factor (cov_cutoff_mod.f90): with r = |z|/c,
+
+            r <= 1:     ((( -r/4 + 1/2) r + 5/8) r - 5/3) r^2 + 1
+            1 < r < 2:  (((( r/12 - 1/2) r + 5/8) r + 5/3) r - 5) r + 4 - 2/(3r)
+            r >= 2:     0
+
+      so gc(0) = 1, gc(c) = 5/24 and gc(z) = 0 for |z| >= 2c.
+
+      Parameters
+      ----------
+      z : array_like
+            Distances (any shape, same units as c)
+      c : float
+            Half-width (> 0)
+
+      Returns
+      -------
+      np.ndarray of the shape of z
+      '''
+      if not c > 0:
+            raise ValueError(f'gaspari_cohn: half-width c must be > 0, got {c}')
+      z = np.abs(np.asarray(z, dtype=float))
+      r = z / c
+      out = np.zeros_like(r)
+      inner = z <= c
+      outer = (z > c) & (z < 2 * c)
+      ri = r[inner]
+      out[inner] = (((-0.25 * ri + 0.5) * ri + 0.625) * ri - 5.0 / 3.0) * ri**2 + 1.0
+      ro = r[outer]
+      out[outer] = ((((ro / 12.0 - 0.5) * ro + 0.625) * ro + 5.0 / 3.0) * ro - 5.0) * ro + 4.0 - 2.0 / (3.0 * ro)
+      return out
+
+
+def create_periodic(sigma, m, dx, loc_fn='gauss'):
+      '''Periodic m x m localization matrix of a 1-D domain of m points with spacing dx
+      (the models use dx = 1/m, i.e. distances in fractions of the domain).
+
+      loc_fn 'gauss' (default): exp(-d^2/(4 sigma)), d = periodic distance * dx (sigma is a
+      variance-like radius; 0.005 with dx = 1/40 gives an e-folding distance of 5.7 points).
+      loc_fn 'gc': Gaspari-Cohn (gaspari_cohn) with half-width sigma in the units of d
+      (support 2 sigma; sigma = 0.1 with dx = 1/40 is a half-width of 4 points). The GC
+      function matched to the Gaussian (same curvature at 0) has half-width sqrt(20 sigma_gauss/3).
+      '''
+      if loc_fn not in ('gauss', 'gc'):
+            raise ValueError(f"loc_fn must be 'gauss' or 'gc', got {loc_fn}")
       if m % 2 == 0: #Even
             cx = m/2
             x = np.concatenate([np.arange(0, cx), np.arange(cx, 0, -1), np.arange(0, cx), np.arange(cx, 0, -1)])
       else: #Odd
             cx = np.floor(m/2)
             x = np.concatenate([np.arange(0, cx+1), np.arange(cx, 0, -1), np.arange(0, cx+1), np.arange(cx, 0, -1)])
-      wlc = np.exp(-((dx*(x))**2)/(2*sigma*2))
+      if loc_fn == 'gc':
+            wlc = gaspari_cohn(dx*x, sigma)
+      else:
+            wlc = np.exp(-((dx*(x))**2)/(2*sigma*2))
       B = np.zeros((m, m))
       for i in range(m):
             B[i, :] = wlc[m - i:2*m - i]

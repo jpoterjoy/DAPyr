@@ -82,10 +82,13 @@ The *obsParams* attribute stores all parameters relating to the observations to 
      - Whether to turn on localization. 0 is off, 1 is on.
    * - `roi`
      - 0.005
-     - Localization radius of influence
+     - Localization radius of influence (L63/L96/L05; distances in fractions of the domain). Gaussian: exp(-d^2/(4 roi)); with `loc_fn` 'gc': Gaspari-Cohn half-width (zero beyond 2 roi)
    * - `roi_x`, `roi_y`, `roi_z`
      - 50000, 50000, 1250
-     - QG: Gaussian localization radii (m) in x, y (periodic) and between layers (layer distance = mean layer thickness, 1250 m with the default layers). QG winds are O(0.01-0.1) m/s with the default parameters: set the observation error `sigma` accordingly (e.g. 0.01), not the default 1
+     - QG: localization radii (m) in x, y (periodic) and between layers (layer distance = mean layer thickness, 1250 m with the default layers): Gaussian standard deviations, or Gaspari-Cohn half-widths with `loc_fn` 'gc' (GC of the scaled distance sqrt((dx/roi_x)^2 + (dy/roi_y)^2 + (dz/roi_z)^2) with half-width 1, zero beyond 2 roi). QG winds are O(0.01-0.1) m/s with the default parameters: set the observation error `sigma` accordingly (e.g. 0.01), not the default 1
+   * - `loc_fn`
+     - 'gauss'
+     - Localization function: 'gauss' (Gaussian) or 'gc' (Gaspari and Cohn 1999, 5th-order piecewise rational, compact support; as DART comp_cov_factor)
    * - `true_obs_err_dist`
      - 0
      - Flag to select observation error distribution to generate observations with (see :doc:`sample_errors <../refguide/obserrs>` )

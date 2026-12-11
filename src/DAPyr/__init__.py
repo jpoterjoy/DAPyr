@@ -246,18 +246,19 @@ class Expt:
                   self.obsParams['infs_y'] = np.ones((Ny,))*init_infs
                   self.obsParams['var_infs'] = np.ones((Nx,))*init_infs
                   self.obsParams['var_infs_y'] = np.ones((Ny,))*init_infs
-            #Create localization matrices
+            #Create localization matrices ('gauss' for experiments saved before loc_fn existed)
+            loc_fn = self.obsParams.get('loc_fn', 'gauss')
             if qg_flag:
                   # Localization rows of the obs points only (H C without the Nx x Nx matrix)
                   if self.obsParams['localize'] == 1:
                         self.obsParams['C'] = QG.localization_rows(points, qg.shape, self.obsParams['roi_x'],
                                                                    self.obsParams['roi_y'], self.obsParams['roi_z'],
-                                                                   qg.dx, qg.dy, qg.dz)
+                                                                   qg.dx, qg.dy, qg.dz, loc_fn)
                   else:
                         self.obsParams['C'] = np.ones((Ny, Nx))
                   return
             if self.obsParams['localize']==1:
-                  C = MISC.create_periodic(self.obsParams['roi'], Nx, 1/Nx)
+                  C = MISC.create_periodic(self.obsParams['roi'], Nx, 1/Nx, loc_fn)
                   #C_kf = MISC.create_periodic(self.obsParams['roi_kf'], Nx, 1/Nx)
                   #C_pf = MISC.create_periodic(self.obsParams['roi_pf'], Nx, 1/Nx)
             else:
@@ -345,9 +346,11 @@ class Expt:
             #Localization
             self.obsParams['localize'] = 1
             self.obsParams['roi'] = 0.005
-            self.obsParams['roi_x'] = 50000.0 #QG: localization radii (m) in x, y and between layers (~3 grid spacings at qg_nx 64)
-            self.obsParams['roi_y'] = 50000.0
-            self.obsParams['roi_z'] = 1250.0  #QG: mean layer distance, so the two layers are coupled (rho ~0.6 for the Gaussian)
+            self.obsParams['roi_x'] = 50000.0 #QG: localization radii (m) in x, y and between layers (~3 grid spacings at qg_nx 64);
+            self.obsParams['roi_y'] = 50000.0 #    Gaussian standard deviations, or GC half-widths with loc_fn 'gc'
+            self.obsParams['roi_z'] = 1250.0  #QG: mean layer distance, so the two layers are coupled (rho ~0.6 Gaussian, 5/24 GC)
+            self.obsParams['loc_fn'] = 'gauss' #'gauss' or 'gc' (Gaspari-Cohn): roi (L63/L96/L05) / roi_x, roi_y, roi_z (QG) are
+                                               #then GC half-widths (support 2*roi); see MISC.create_periodic, QG.localization_rows
             #EnKF Parameters
             self.obsParams['inf_flag'] = 0 #Default No Inflation
             self.obsParams['gamma'] = 0.30
@@ -528,7 +531,10 @@ class Expt:
                   0: Off
                   1: On
             roi: {self.getParam('roi')} # Localization Radius
-            roi_x, roi_y, roi_z: {self.getParam('roi_x')}, {self.getParam('roi_y')}, {self.getParam('roi_z')} # QG: Gaussian localization radii (m) in x, y and between layers
+            roi_x, roi_y, roi_z: {self.getParam('roi_x')}, {self.getParam('roi_y')}, {self.getParam('roi_z')} # QG: localization radii (m) in x, y and between layers
+            loc_fn: {self.getParam('loc_fn')} # Localization function
+                  gauss: Gaussian (roi variance-like for L63/L96/L05, roi_* standard deviations for QG)
+                  gc: Gaspari-Cohn (1999), roi / roi_* = half-width (zero beyond 2*roi)
             -----Kalman Filter (EnSRF)-----
             inf_flag: {self.getParam('inf_flag')} # Inflation Method
                   0: No Inflation
