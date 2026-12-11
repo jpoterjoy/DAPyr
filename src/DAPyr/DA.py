@@ -123,7 +123,7 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
                resample_neff : float = 1.0, min_weight : float = 1e-15,
                abs_floors : bool = False,
                rng : np.random.Generator = None,
-               cache_elems : int = 20_000_000):
+               cache_elems : int = 20_000_000, rehx=None):
     '''Performs a Local Particle Filter update (Poterjoy 2016, 2022), following
     the MATLAB LPF (Oct 2026) that the DART LPF is synchronized with.
 
@@ -198,6 +198,12 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         are kept between the regularization and update passes when they number at
         most cache_elems (default 2e7, 160 MB); otherwise they are recomputed.
         Results are the same either way.
+    rehx : callable, optional
+        Recompute obs-space rows from the updated state before each pass after the first
+        (MATLAB/JEDI 'recompute hofx'): rehx(x) -> (rows, vals), rows = indices into the
+        rows of hx that pass QC, vals = (len(rows), Ne) new values. Other rows keep being
+        merged. Without tempering (one pass) it is never called. Default None (obs-space
+        rows merged like state rows); runDA passes one by default (Expt parameter rehx).
 
     Returns
     --------
@@ -250,6 +256,9 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
     niter = 0
     while max_res > 0 and min_res < 1:
         niter += 1
+        if rehx is not None and niter > 1:
+            rows_, vals_ = rehx(z[ix])
+            z[iy[np.asarray(rows_)]] = vals_
         zo = z.copy()
 
         # Obs-space likelihood weights, tempered so that no normalized weight

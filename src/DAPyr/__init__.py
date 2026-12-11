@@ -294,6 +294,7 @@ class Expt:
             self.obsParams['resample_neff'] = 1.0 #Resample/merge an ob only if its Neff < resample_neff*Ne
             self.obsParams['min_weight'] = 1e-15  #Likelihood weight floor (min normalized weight * Ne); 0 = off
             self.obsParams['abs_floors'] = False  #True: old absolute merge floors (1e-12, 1e-5) instead of relative ones
+            self.obsParams['rehx'] = True         #LPF: recompute h(x) from the updated state before each tempering pass after the first
 
             #Observation Error Distribution Parameters
             default_gaussian_params = {'mu': 0, 'sigma' : 1}
@@ -473,6 +474,7 @@ class Expt:
             resample_neff: {self.getParam('resample_neff')} # Resample and merge an observation only if its Neff < resample_neff*Ne
             min_weight: {self.getParam('min_weight')} # Weight floor: no normalized likelihood weight below min_weight/Ne (0 = off)
             abs_floors: {self.getParam('abs_floors')} # Merge floors: False relative to each variable's scale, True old absolute values
+            rehx: {self.getParam('rehx')} # Recompute h(x) before each tempering pass after the first (True) or merge the obs-space rows (False)
             ------------------------
             Miscellaneous Information
             ------------------------
@@ -1000,6 +1002,8 @@ def runDA(expt: Expt, maxT : int = None):
       lpf_opts = {key: expt.getParam(key) for key in
                   ('n_moments', 'merge_flag', 'qm_moments', 'resample_neff', 'min_weight', 'abs_floors')}
       lpf_opts = {key: val for key, val in lpf_opts.items() if val is not None}
+      # Recompute h(x) between tempering passes (default; experiments saved before the option existed get it too)
+      lpf_rehx = expt.getParam('rehx') is not False and expt.getParam('rehx') != 0
       seed = expt.getParam('seed')
       # Separate stream for LPF resampling, reproducible when a seed is set
       lpf_rng = np.random.default_rng([seed, 1]) if seed is not None and seed >= 0 else np.random.default_rng()
@@ -1102,13 +1106,15 @@ def runDA(expt: Expt, maxT : int = None):
             spread[t, 0] = np.sqrt(np.mean(np.sum((xf - xm)**2, axis = -1)/(Ne - 1)))
             if saveForecastEns:
                   x_fore_ens[:, :, t] = xf
-            match h_flag:
-                  case 0:
-                        hx = np.matmul(H, xf)
-                  case 1:
-                        hx = np.matmul(H, np.square(xf))
-                  case 2:
-                        hx = np.matmul(H, np.log(np.abs(xf)))
+            def obs_operator(xx):
+                  match h_flag:
+                        case 0:
+                              return np.matmul(H, xx)
+                        case 1:
+                              return np.matmul(H, np.square(xx))
+                        case 2:
+                              return np.matmul(H, np.log(np.abs(xx)))
+            hx = obs_operator(xf)
 
             hxm = np.mean(hx, axis = -1)[:, None]
             qaqcpass = np.zeros((Ny,))
@@ -1131,8 +1137,15 @@ def runDA(expt: Expt, maxT : int = None):
                         else:
                               xa, infs, infs_y, var_infs, var_infs_y, e_flag = da_results
                   case 1: #LPF
+                        if lpf_rehx:
+                              # h(x) of the updated particles for the obs that pass QC (rows of lpf_update's hx)
+                              keep_obs = qaqcpass == 0
+                              def rehx(xx, keep_obs = keep_obs):
+                                    return np.arange(int(np.sum(keep_obs))), obs_operator(xx)[keep_obs]
+                        else:
+                              rehx = None
                         xa, e_flag = DA.lpf_update(xf, hx, Y[:, t], H, C, Nt_eff*Ne, min_res, maxiter, kddm_flag, e_flag, qaqcpass, L,
-                                                   rng = lpf_rng, **lpf_opts)
+                                                   rng = lpf_rng, rehx = rehx, **lpf_opts)
                   case 2: # Nothing
                         xa = xf
 
