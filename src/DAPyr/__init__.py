@@ -370,6 +370,7 @@ class Expt:
             self.obsParams['sparse'] = False      #LPF: update only rows with rho > 0 per ob (bootstrap PF at rho = 1)
             self.obsParams['use_numba'] = False   #LPF: numba kernels for weights/moments/CF merge (agree to rounding)
             self.obsParams['fast_sparse'] = False #LPF (with sparse): fused numba sparse pass; non-exact, verify by scores
+            self.obsParams['fused'] = False       #LPF: whole observation loop of each pass in numba (threads over rows); bit-identical to use_numba
 
             #Observation Error Distribution Parameters
             default_gaussian_params = {'mu': 0, 'sigma' : 1}
@@ -1109,7 +1110,7 @@ def runDA(expt: Expt, maxT : int = None):
       # LPF options; experiments saved before these existed use the lpf_update defaults
       lpf_opts = {key: expt.getParam(key) for key in
                   ('n_moments', 'merge_flag', 'qm_moments', 'resample_neff', 'min_weight', 'abs_floors',
-                   'sparse', 'use_numba', 'fast_sparse')}
+                   'sparse', 'use_numba', 'fast_sparse', 'fused')}
       lpf_opts = {key: val for key, val in lpf_opts.items() if val is not None}
       # Recompute h(x) between tempering passes (default; experiments saved before the option existed get it too)
       lpf_rehx = expt.getParam('rehx') is not False and expt.getParam('rehx') != 0

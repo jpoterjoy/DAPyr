@@ -7,6 +7,14 @@ import functools
 
 #TODO Clean up and comment inside functions
 
+_NOIDX = np.zeros(1, dtype=np.int64)  # placeholder index arrays for the dense fused pass
+
+
+def _skip_mask(uninf, Ny):
+    '''Boolean array of the observations the fused pass skips (skip_uninformative).'''
+    return np.zeros(Ny, dtype=np.bool_) if uninf is None else np.ascontiguousarray(uninf, dtype=np.bool_)
+
+
 def EnSRF_update(xf : np.ndarray, hx : np.ndarray, 
                  y : np.ndarray, HC : np.ndarray, HCH: np.ndarray,
                  var_y : float, inf_flag:int,
@@ -112,11 +120,15 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
 
 
 def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng, merge_flag,
-                     n_moments, qm_moments, use_numba, diag, fast=False, abs_floors=False, uninf=None):
+                     n_moments, qm_moments, use_numba, diag, fast=False, abs_floors=False, uninf=None, fused=False):
     '''One LPF pass (regularization + update) restricted, per observation, to the rows with rho > 0 and the
     observation's own row. Same arithmetic as the dense pass on those rows; rows with rho = 0 are left as they are.
-    Returns (z, beta, res, omega of all rows after the last observation, ok).'''
+    fused (CF merge only): the observation loops run in MISC.lpf_fused_reg / lpf_fused_pass (bit-identical to
+    use_numba=True). Returns (z, beta, res, omega of all rows after the last observation, ok).'''
     zo = z.copy()
+    if fused:
+        return _lpf_sparse_pass_fused(z, zo, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng,
+                                      n_moments, diag, abs_floors, uninf)
     rows = []
     for i in range(Ny):
         r = np.flatnonzero(C[i] > 0)
@@ -181,6 +193,13 @@ def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, re
             MISC.pf_merge_cf_rows_nbp(z, zo, r, ind, loc, zm, zv, om, n_moments, abs_floors)
         else:
             z[r] = MISC.pf_merge_cf(z[r], zr[:, ind], loc, zm, zv, om, zr, n_moments, abs_floors)
+    return _lpf_sparse_pending(z, zo, lw, beta, res, last_acc, last_merge, last_any, merge_flag, qm_moments,
+                               use_numba, n_moments, abs_floors)
+
+
+def _lpf_sparse_pending(z, zo, lw, beta, res, last_acc, last_merge, last_any, merge_flag, qm_moments, use_numba,
+                        n_moments, abs_floors):
+    '''End of a sparse pass: weights of all rows after the last observation and the pending merges.'''
     omega_full = np.exp(-lw * beta[:, None]); omega_full /= np.sum(omega_full, axis=1, keepdims=True)
     # Weights of observations whose resampling was skipped (nearly uniform weights) still accumulate in lw; the dense
     # pass applies them at the next merge of ANY observation (it re-maps every row). Apply them here, once, to the rows
@@ -204,6 +223,46 @@ def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, re
     return z, beta, res, omega_full, True
 
 
+def _lpf_diag_pass(diag, lw, beta, Ny):
+    '''Per-pass diagnostics (beta, ESS of the untempered and tempered localized weights); returns the uniq array.'''
+    def _ess(a):
+        w_ = np.exp(-(a - np.min(a, axis=1, keepdims=True)))
+        w_ = w_ / np.sum(w_, axis=1, keepdims=True)
+        return 1.0 / np.sum(w_**2, axis=1)
+    diag.setdefault('beta', []).append(np.array(beta, dtype=float))
+    diag.setdefault('ess_full', []).append(_ess(lw))
+    diag.setdefault('ess_temp', []).append(_ess(lw * np.asarray(beta)[:, None]))
+    uniq = np.full(Ny, np.nan)
+    diag.setdefault('uniq', []).append(uniq)
+    return uniq
+
+
+def _lpf_sparse_pass_fused(z, zo, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng,
+                           n_moments, diag, abs_floors, uninf):
+    '''_lpf_sparse_pass with use_numba=True and merge_flag 0, both observation loops in numba (MISC.lpf_fused_reg,
+    MISC.lpf_fused_pass); same arithmetic and random draws, so bit-identical to it.'''
+    M = C > 0
+    M[np.arange(Ny), iy1] = True                     # rows of each ob: rho > 0 plus its own row (sorted)
+    ii, ridx = np.nonzero(M)
+    rptr = np.searchsorted(ii, np.arange(Ny + 1))
+    vv, cobs = np.nonzero(M.T)
+    cptr = np.searchsorted(vv, np.arange(Nv + 1))
+    A = Ne * wo - 1
+    lw = MISC.lpf_fused_reg(C, A, epsilon, True, cptr, cobs)
+    beta, res = beta_fn(lw, N_eff, res)
+    uniq = _lpf_diag_pass(diag, lw, beta, Ny) if diag is not None else None
+    lw = np.zeros((Nv, Ne))
+    last_acc = np.full(Nv, -1); last_merge = np.full(Nv, -1)
+    status, uq, last_any = MISC.lpf_fused_pass(z, zo, C, A, epsilon, np.ascontiguousarray(beta, dtype=float), iy1, 0,
+                                               _skip_mask(uninf, Ny), True, rptr, ridx, resample_neff, n_moments, abs_floors, rng, lw,
+                                               np.empty((Nv, Ne)), np.empty(Nv), np.empty(Nv), last_acc, last_merge)
+    if status != 0:
+        return z, beta, res, None, False
+    if uniq is not None:
+        uniq[:] = uq
+    return _lpf_sparse_pending(z, zo, lw, beta, res, last_acc, last_merge, last_any, 0, 2, True, n_moments, abs_floors)
+
+
 def lpf_update(x : np.ndarray, hx : np.ndarray,
                Y : np.ndarray,
                H : np.ndarray, C_pf : np.ndarray,
@@ -219,7 +278,7 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
                cache_elems : int = 20_000_000,
                hx_obs : np.ndarray = None, C_obs : np.ndarray = None,
                use_numba : bool = False, diag : dict = None, sparse : bool = False,
-               rehx=None, fast_sparse : bool = False, skip_uninformative : bool = True):
+               rehx=None, fast_sparse : bool = False, skip_uninformative : bool = True, fused : bool = False):
     '''Performs a Local Particle Filter update (Poterjoy 2016, 2022), following
     the MATLAB LPF (Oct 2026) that the DART LPF is synchronized with.
 
@@ -312,6 +371,13 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         With sparse: fused numba kernels (rows split across numba threads) for the per-observation weight
         accumulation, tempered weights and moments of the sparse pass. Same arithmetic as the numpy lines, so results
         agree to rounding only (not bit-identical). Default False.
+    fused : bool, optional
+        Run each tempering pass in two numba functions (MISC.lpf_fused_reg for the regularization log-weights,
+        MISC.lpf_fused_pass for the whole serial observation loop: weights, resampling test, systematic resampling,
+        CF merge), with the rows split across numba threads inside each observation. Same arithmetic and the same
+        random draws as use_numba=True, so the result is bit-identical to it (at any number of numba threads); dense
+        or sparse. Not used with merge_flag = 1 (quantile mapping) or Ne > MISC.PW_MAX_N (7000), which run the
+        per-observation loop (use_numba as given). With sparse, takes precedence over fast_sparse. Default False.
     sparse : bool, optional
         Work only on the variables (state and obs-space rows) with a non-zero localization weight for each
         observation, plus the observation's own row: localized log-weight terms, tempered weights, posterior moments
@@ -438,12 +504,13 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         # from the regularization pass for the update pass when they fit in memory
         def logw_term(i):
             return np.log(np.outer(C[i], Ne * wo[i] - 1) + 1 + epsilon)
-        cache = [] if Ny * Nv * Ne <= cache_elems else None
+        use_fused = fused and merge_flag == 0 and Ne <= MISC.PW_MAX_N
+        cache = [] if (Ny * Nv * Ne <= cache_elems and not use_fused) else None
         if sparse:
             return_sparse = _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn=MISC.get_reg,
                                               iy1=iy1, resample_neff=resample_neff, rng=rng, merge_flag=merge_flag,
                                               n_moments=n_moments, qm_moments=qm_moments, use_numba=use_numba, diag=diag,
-                                              fast=fast_sparse, abs_floors=abs_floors, uninf=uninf)
+                                              fast=fast_sparse, abs_floors=abs_floors, uninf=uninf, fused=use_fused)
             z, beta, res, omega_full, ok = return_sparse
             if not ok:
                 e_flag = 1
@@ -458,24 +525,40 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
             continue
 
         # Regularization coefficients from the log-weights of all observations
-        lw = np.zeros((Nv, Ne))
-        for i in range(Ny):
-            term = logw_term(i)
-            if cache is not None:
-                cache.append(term)
-            lw -= term
-            lw -= np.min(lw, axis=1, keepdims=True)
+        if use_fused:
+            A = Ne * wo - 1
+            lw = MISC.lpf_fused_reg(C, A, epsilon, False, _NOIDX, _NOIDX)
+        else:
+            lw = np.zeros((Nv, Ne))
+            for i in range(Ny):
+                term = logw_term(i)
+                if cache is not None:
+                    cache.append(term)
+                lw -= term
+                lw -= np.min(lw, axis=1, keepdims=True)
         beta, res = MISC.get_reg(lw, N_eff, res)
         if diag is not None:
-            def _ess(a):
-                w_ = np.exp(-(a - np.min(a, axis=1, keepdims=True)))
-                w_ = w_ / np.sum(w_, axis=1, keepdims=True)
-                return 1.0 / np.sum(w_**2, axis=1)
-            diag.setdefault('beta', []).append(np.array(beta, dtype=float))
-            diag.setdefault('ess_full', []).append(_ess(lw))
-            diag.setdefault('ess_temp', []).append(_ess(lw * np.asarray(beta)[:, None]))
-            uniq = np.full(Ny, np.nan)
-            diag.setdefault('uniq', []).append(uniq)
+            uniq = _lpf_diag_pass(diag, lw, beta, Ny)
+
+        if use_fused:
+            z = np.ascontiguousarray(z)
+            omega = np.empty((Nv, Ne))
+            status, uq, _ = MISC.lpf_fused_pass(z, zo, C, A, epsilon, np.ascontiguousarray(beta, dtype=float), iy1,
+                                                Nx, _skip_mask(uninf, Ny), False, _NOIDX, _NOIDX, resample_neff, n_moments, abs_floors, rng,
+                                                np.zeros((Nv, Ne)), omega, np.empty(Nv), np.empty(Nv), _NOIDX, _NOIDX)
+            if status != 0:
+                e_flag = 1
+                return np.nan, e_flag
+            if diag is not None:
+                uniq[:] = uq
+            if kddm_flag == 1 and Ny > 0 and not (uninf is not None and np.all(uninf)):
+                z = MISC.kddm_rows(z, zo, omega, abs_floors=abs_floors)
+            max_res = np.max(res[iy]) if Ny > 0 else 0.0
+            if diag is not None:
+                diag['passes'] = niter
+            if niter == maxiter:
+                break
+            continue
 
         # Update pass: tempered weights and posterior moments after each observation
         # depend only on the particles at the start of the pass (zo)

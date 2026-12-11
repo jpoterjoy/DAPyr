@@ -1197,3 +1197,336 @@ def lpf_kernels():
     if _nb.get_num_threads() > 1:
         return lpf_obs_weights_nbp, pf_merge_cf_nbp
     return lpf_obs_weights_nb, pf_merge_cf_nb
+
+
+# ---------------------------------------------------------------------------
+# Fused LPF pass (lpf_update(..., fused=True)): the whole serial observation loop of one tempering pass in one
+# numba function, rows split across numba threads inside each observation. Same arithmetic, in the same order, as
+# the use_numba=True path (dense: lpf_obs_weights_nb + pf_merge_cf_nb; sparse: the numpy weight lines of
+# _lpf_sparse_pass, whose sums are numpy's pairwise sums, reproduced by _pw_sum, + pf_merge_cf_rows_nbp), and the
+# same random draws (rng.random, rng.permutation through numba's Generator support, which advances the caller's
+# generator), so the result is bit-identical to that path at any thread count.
+# ---------------------------------------------------------------------------
+
+@_nb.njit(cache=True)
+def _pw_term(a, b, m, k, mode):
+    if mode == 0:
+        return a[k]
+    if mode == 1:
+        return a[k] * b[k]
+    if mode == 2:
+        return a[k] * a[k]
+    d = b[k] - m
+    return a[k] * (d * d)
+
+
+@_nb.njit(cache=True)
+def _pw_leaf(a, b, m, s, n, mode):
+    """numpy's pairwise_sum_DOUBLE for n <= 128 terms (k = s..s+n-1): sequential below 8 terms, else 8
+    accumulators combined as ((r0+r1)+(r2+r3))+((r4+r5)+(r6+r7)), then the remainder."""
+    if n < 8:
+        res = 0.0
+        for i in range(n):
+            res += _pw_term(a, b, m, s + i, mode)
+        return res
+    r0 = _pw_term(a, b, m, s, mode); r1 = _pw_term(a, b, m, s + 1, mode)
+    r2 = _pw_term(a, b, m, s + 2, mode); r3 = _pw_term(a, b, m, s + 3, mode)
+    r4 = _pw_term(a, b, m, s + 4, mode); r5 = _pw_term(a, b, m, s + 5, mode)
+    r6 = _pw_term(a, b, m, s + 6, mode); r7 = _pw_term(a, b, m, s + 7, mode)
+    top = n - n % 8
+    i = 8
+    while i < top:
+        r0 += _pw_term(a, b, m, s + i, mode); r1 += _pw_term(a, b, m, s + i + 1, mode)
+        r2 += _pw_term(a, b, m, s + i + 2, mode); r3 += _pw_term(a, b, m, s + i + 3, mode)
+        r4 += _pw_term(a, b, m, s + i + 4, mode); r5 += _pw_term(a, b, m, s + i + 5, mode)
+        r6 += _pw_term(a, b, m, s + i + 6, mode); r7 += _pw_term(a, b, m, s + i + 7, mode)
+        i += 8
+    res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+    while i < n:
+        res += _pw_term(a, b, m, s + i, mode)
+        i += 1
+    return res
+
+
+# numpy halves blocks above 128 terms (n2 = n//2 rounded down to a multiple of 8) recursively. Recursive numba
+# functions cannot be called inside prange (unresolved symbol / crash), so the recursion is unrolled to 6 levels:
+# up to PW_MAX_N terms (an ensemble size limit for the fused pass).
+PW_MAX_N = 7000
+
+
+@_nb.njit(cache=True)
+def _pw1(a, b, m, s, n, mode):
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw_leaf(a, b, m, s, n2, mode) + _pw_leaf(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def _pw2(a, b, m, s, n, mode):
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw1(a, b, m, s, n2, mode) + _pw1(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def _pw3(a, b, m, s, n, mode):
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw2(a, b, m, s, n2, mode) + _pw2(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def _pw4(a, b, m, s, n, mode):
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw3(a, b, m, s, n2, mode) + _pw3(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def _pw5(a, b, m, s, n, mode):
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw4(a, b, m, s, n2, mode) + _pw4(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def _pw_sum(a, b, m, s, n, mode):
+    """numpy's pairwise summation (pairwise_sum_DOUBLE) of the terms a[k] (mode 0), a[k]*b[k] (1), a[k]**2 (2) or
+    a[k]*(b[k]-m)**2 (3), k = s..s+n-1, n <= PW_MAX_N. Same order of operations as np.sum of the formed array
+    (contiguous, one row), hence the same result."""
+    if n <= 128:
+        return _pw_leaf(a, b, m, s, n, mode)
+    n2 = n // 2; n2 -= n2 % 8
+    return _pw5(a, b, m, s, n2, mode) + _pw5(a, b, m, s + n2, n - n2, mode)
+
+
+@_nb.njit(cache=True)
+def np_sum_nb(a, b, m, mode):
+    """np.sum of the terms of _pw_sum over a 1-D array (numpy adds the result to the identity 0.0)."""
+    return 0.0 + _pw_sum(a, b, m, 0, a.shape[0], mode)
+
+
+@_nb.njit(cache=True)
+def _fused_weights_row(lw, omega, zm, zv, zo, v, c, A_i, eps, beta_v, numpy_sums):
+    """Row v for one observation: lw[v] -= log(c*A_i + 1 + eps) (A_i = Ne*wo_i - 1), shifted to minimum 0; tempered
+    normalized weights omega[v] = exp(-lw[v]*beta_v); weighted mean zm[v] and bias-corrected variance zv[v] (0 where
+    undefined) of zo[v]. numpy_sums False: lpf_obs_weights_nb arithmetic (sequential sums, dense use_numba path);
+    True: the numpy lines of _lpf_sparse_pass (pairwise sums)."""
+    Ne = lw.shape[1]
+    mn = np.inf
+    for j in range(Ne):
+        lw[v, j] -= np.log(c * A_i[j] + 1 + eps)
+        if lw[v, j] < mn:
+            mn = lw[v, j]
+    if not numpy_sums:
+        tot = 0.0
+        for j in range(Ne):
+            lw[v, j] -= mn
+            omega[v, j] = np.exp(-lw[v, j] * beta_v)
+            tot += omega[v, j]
+        m = 0.0; s2 = 0.0
+        for j in range(Ne):
+            omega[v, j] /= tot
+            m += omega[v, j] * zo[v, j]
+            s2 += omega[v, j] * omega[v, j]
+        var = 0.0
+        for j in range(Ne):
+            var += omega[v, j] * (zo[v, j] - m) ** 2
+        zm[v] = m
+        den = 1 - s2
+        zv[v] = var / den if (den != 0 and np.isfinite(var / den)) else 0.0
+        return
+    for j in range(Ne):
+        lw[v, j] -= mn
+        omega[v, j] = np.exp(-lw[v, j] * beta_v)
+    om = omega[v]
+    zr = zo[v]
+    tot = np_sum_nb(om, om, 0.0, 0)
+    for j in range(Ne):
+        om[j] = om[j] / tot
+    m = np_sum_nb(om, zr, 0.0, 1)
+    var = np_sum_nb(om, zr, m, 3) / (1 - np_sum_nb(om, om, 0.0, 2))
+    zm[v] = m
+    zv[v] = var if np.isfinite(var) else 0.0
+
+
+@_nb.njit(cache=True)
+def _fused_merge_row(zt, zo, rv, ind, L, m, va, wr, nmom, abs_floors):
+    """Cornish-Fisher merge of row rv in place (x = zt[rv], xs = zo[rv, ind], xo = zo[rv], weights wr): the per-row
+    arithmetic of pf_merge_cf_nb / pf_merge_cf_rows_nbp."""
+    Ne = zt.shape[1]
+    xa = np.empty(Ne); z = np.empty(Ne); zn = np.empty(Ne); dxt = np.empty(Ne)
+    for j in range(Ne):
+        xa[j] = L * (zo[rv, ind[j]] - m) + (1 - L) * (zt[rv, j] - m)
+    mu_p = 0.0
+    for j in range(Ne):
+        mu_p += xa[j]
+    mu_p /= Ne
+    ss = 0.0
+    for j in range(Ne):
+        xa[j] -= mu_p
+        ss += xa[j] * xa[j]
+    sig_p = np.sqrt(ss / (Ne - 1))
+    if abs_floors:
+        tol_p = 1e-12
+        sig_p = max(sig_p, 1e-12)
+        sig_t = np.sqrt(max(va, 1e-12))
+        gate = 1e-5
+    else:   # relative to the variable's scale (as pf_merge_cf)
+        tol_p = 1e-12 * max(max(abs(m), np.sqrt(max(va, 0.0))), _TINY)
+        sig_t = np.sqrt(max(va, 0.0))
+        gate = 1e-5 * sig_p
+    for j in range(Ne):
+        z[j] = xa[j] / sig_p if sig_p > tol_p else 0.0
+    if nmom >= 3:
+        s2 = 0.0; s3 = 0.0; m3t = 0.0; maxz = 0.0; sk = 0.0
+        for j in range(Ne):
+            dxt[j] = zo[rv, j] - m
+            w2 = wr[j] * wr[j]
+            s2 += w2; s3 += w2 * wr[j]
+            m3t += wr[j] * dxt[j] * dxt[j] * dxt[j]
+            az = abs(z[j])
+            if az > maxz:
+                maxz = az
+            sk += z[j] * z[j] * z[j]
+        if maxz < 1e-6:
+            maxz = 1.0
+        denom3 = 1 - 3 * s2 + 2 * s3
+        if (sig_t > gate) and (denom3 > 1e-4):
+            skew_t = (m3t / denom3) / sig_t**3
+        else:
+            skew_t = 0.0
+        skew_p = sk * Ne / ((Ne - 1) * (Ne - 2))
+        neff = 1.0 / s2
+        dS = skew_t - skew_p
+        dS = dS * dS**2 / (dS**2 + 6.0 / neff + 6.0 / Ne)
+        lim = 2.85 / maxz
+        dS = min(max(dS, -lim), lim)
+        for j in range(Ne):
+            zn[j] = z[j] + (dS / 6) * (z[j] * z[j] - 1)
+        if nmom >= 4:
+            kp = _wkurt_row(xa, xa, False)
+            kt = _wkurt_row(dxt, wr, True)
+            if not (np.isfinite(kt) and np.isfinite(kp) and sig_t > gate):
+                kt = 0.0; kp = 0.0
+            dK = kt - kp
+            dK = dK * dK**2 / (dK**2 + 24.0 / neff + 24.0 / Ne)
+            lim = 4.0 / (maxz * maxz)
+            dK = min(max(dK, -lim), lim)
+            for j in range(Ne):
+                z3 = z[j] * z[j] * z[j]
+                zn[j] += (dK / 24) * (z3 - 3 * z[j]) - (dS * dS / 36) * (2 * z3 - 5 * z[j])
+        mz = 0.0
+        for j in range(Ne):
+            mz += zn[j]
+        mz /= Ne
+        sz = 0.0
+        for j in range(Ne):
+            zn[j] -= mz
+            sz += zn[j] * zn[j]
+        sz = np.sqrt(sz / (Ne - 1))
+        for j in range(Ne):
+            z[j] = zn[j] / sz if sz > 1e-12 else 0.0
+    for j in range(Ne):
+        val = m + sig_t * z[j]
+        if (not np.isfinite(val)) or sig_p <= tol_p:
+            val = zo[rv, ind[j]]
+        zt[rv, j] = val
+
+
+@_nb.njit(cache=True, parallel=True)
+def lpf_fused_reg(C, A, eps, sparse, cptr, cobs):
+    """Localized negative log-weights of all observations for the regularization step (lw, Nv x Ne): for each row v
+    and each observation i in order (dense: all; sparse: those with v among their rows, cptr/cobs = CSC lists),
+    lw[v] -= log(C[i, v]*A[i] + 1 + eps), then shifted to minimum 0. Rows split across numba threads; the per-row
+    arithmetic is that of the Python loop, so the result is the same bit for bit."""
+    Ny, Nv = C.shape
+    Ne = A.shape[1]
+    lw = np.zeros((Nv, Ne))
+    for v in _nb.prange(Nv):
+        nobs = (cptr[v + 1] - cptr[v]) if sparse else Ny
+        for t in range(nobs):
+            i = cobs[cptr[v] + t] if sparse else t
+            c = C[i, v]
+            mn = np.inf
+            for j in range(Ne):
+                lw[v, j] -= np.log(c * A[i, j] + 1 + eps)
+                if lw[v, j] < mn:
+                    mn = lw[v, j]
+            for j in range(Ne):
+                lw[v, j] -= mn
+    return lw
+
+
+@_nb.njit(cache=True, parallel=True)
+def lpf_fused_pass(z, zo, C, A, eps, beta, iy1, nx, skip, sparse, rptr, ridx, resample_neff, nmom, abs_floors, rng,
+                   lw, omega, zm, zv, last_acc, last_merge):
+    """One LPF update pass over all observations (CF merge), in place on z (rows of zo = z at the start of the pass).
+
+    Observations with skip[i] (skip_uninformative: exactly uniform likelihood weights) are left out entirely (no
+    weight accumulation, resampling or merge). For each other observation i: row iy1[i] is updated first (weights), the resampling test is made on its tempered
+    weights (skip if beta = 0, exactly uniform weights, or not 1 < resample_neff*Ne*sum(w^2)), indices are drawn by
+    systematic resampling from rng (rng.random, rng.permutation, as systematic_sampling), then every row (dense) or
+    the rows ridx[rptr[i]:rptr[i+1]] (sparse) gets its weights updated and, if resampled, is merged with loc =
+    C[i, v]*beta[v] (prange). lw, omega, zm, zv (Nv x Ne, Nv) are work arrays; after the call omega holds the weights
+    after the last observation (rows touched by it). Sparse: last_acc/last_merge (Nv) get the index of the last
+    observation that touched/merged each row.
+
+    Returns (status, uniq, last_any): status 1 if a weighted mean is NaN (dense: state rows < nx; sparse: the
+    observation's rows), else 0; uniq (Ny) distinct particles drawn per observation (NaN where skipped); last_any the
+    last observation merged (-1 if none)."""
+    Ny = C.shape[0]
+    Nv, Ne = zo.shape
+    uniq = np.full(Ny, np.nan)
+    last_any = -1
+    ind = np.zeros(Ne, dtype=np.int64)
+    for i in range(Ny):
+        if skip[i]:
+            continue
+        k = iy1[i]
+        A_i = A[i]
+        s0 = rptr[i] if sparse else 0
+        nr = (rptr[i + 1] - s0) if sparse else Nv
+        _fused_weights_row(lw, omega, zm, zv, zo, k, C[i, k], A_i, eps, beta[k], sparse)
+        wk = omega[k]
+        wmax = -np.inf; wmin = np.inf
+        for j in range(Ne):
+            if wk[j] > wmax:
+                wmax = wk[j]
+            if wk[j] < wmin:
+                wmin = wk[j]
+        do = (beta[k] > 0) and (wmax != wmin) and (1 < resample_neff * Ne * np_sum_nb(wk, wk, 0.0, 2))
+        if do:
+            ind0, seen, extra = _sys_draw_nb(wk, rng.random())
+            ind = _sys_fill_nb(ind0, seen, extra, rng.permutation(extra.shape[0]))
+            nu = 0
+            for j in range(Ne):
+                if seen[j]:
+                    nu += 1
+            uniq[i] = nu
+        for a in _nb.prange(nr):
+            v = np.int64(ridx[s0 + a]) if sparse else np.int64(a)
+            if v != k:
+                _fused_weights_row(lw, omega, zm, zv, zo, v, C[i, v], A_i, eps, beta[v], sparse)
+            if sparse:
+                last_acc[v] = i
+                if do:
+                    last_merge[v] = i
+            if do:
+                _fused_merge_row(z, zo, v, ind, C[i, v] * beta[v], zm[v], zv[v], omega[v], nmom, abs_floors)
+        if do:
+            last_any = i
+        if sparse:
+            for a in range(nr):
+                if np.isnan(zm[ridx[s0 + a]]):
+                    return 1, uniq, last_any
+        else:
+            for v in range(nx):
+                if np.isnan(zm[v]):
+                    return 1, uniq, last_any
+    return 0, uniq, last_any
