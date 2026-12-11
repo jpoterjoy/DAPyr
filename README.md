@@ -12,7 +12,7 @@ secret readme edit
 1. Lorenz 1963
 2. Lorenz 1996
 3. Lorenz 2005
-4. Two-layer quasi-geostrophic model ([pyqg-jax](https://github.com/karlotness/pyqg-jax); optional: `pip install "DAPyr[qg]"`), with wind observations. QG model and wind observation operator adapted from Leah White, DA_EnsembleExpansion (branch ref/DAPyr_QG, 7c0acb6), with help from Quentin Simmons.
+4. Two-layer quasi-geostrophic model ([pyqg-jax](https://github.com/karlotness/pyqg-jax); optional: `pip install "DAPyr[qg]"`), with wind observations. QG model and wind observation operator by Quentin Simmons and Leah White: originally brought into DAPyr by Quentin Simmons (his DAPyr branch for 4D-Var), adapted here from Leah White's DA_EnsembleExpansion (branch ref/DAPyr_QG, 7c0acb6).
 
 ### Data Assimilation Methods:
 1. Ensemble Square Root Filter [(Whitaker and Hamill, 2002)](https://journals.ametsoc.org/view/journals/mwre/130/7/1520-0493_2002_130_1913_edawpo_2.0.co_2.xml)
