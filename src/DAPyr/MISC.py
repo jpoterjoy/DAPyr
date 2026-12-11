@@ -360,7 +360,7 @@ def wkurt(d, w=None):
     return k
 
 
-def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
+def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4, abs_floors=False):
     '''Merge resampled and current particles, then fit up to four moments of the
     weighted posterior with a Cornish-Fisher mapping.
 
@@ -392,6 +392,12 @@ def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
         Particles the weights refer to (Nv x Ne)
     nmom : int
         Number of moments to fit: 2, 3 or 4
+    abs_floors : bool
+        False (default): the zero-spread test, the target variance floor and the
+        skewness/kurtosis gates are relative to each variable's mean/spread (as
+        DART pf_abs_floors = .false.). True: the old absolute values 1e-12
+        (spread test, variance floor, i.e. a target std of at least 1e-6) and
+        1e-5 (gates), meant for O(1) variables.
 
     Returns
     -------
@@ -406,9 +412,21 @@ def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
     # Standardize the blended particles
     mu_p = np.mean(xa, axis=1, keepdims=True)
     dx_p = xa - mu_p
-    sig_p = np.maximum(np.sqrt(np.sum(dx_p**2, axis=1, keepdims=True) / (Ne - 1)), 1e-12)
-    z = dx_p / sig_p
-    sig_t = np.sqrt(np.maximum(var_a, 1e-12))[:, None]
+    sig_p = np.sqrt(np.sum(dx_p**2, axis=1, keepdims=True) / (Ne - 1))
+    if abs_floors:
+        tol_p = 1e-12
+        sig_p = np.maximum(sig_p, 1e-12)
+        z = dx_p / sig_p
+        sig_t = np.sqrt(np.maximum(var_a, 1e-12))[:, None]
+        gate = 1e-5
+    else:
+        # zero-spread test relative to the variable's scale; no variance floor
+        tol_p = 1e-12 * np.maximum(np.maximum(np.abs(xmpf), np.sqrt(np.maximum(var_a, 0.0))[:, None]),
+                                   np.finfo(float).tiny)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            z = np.where(sig_p > tol_p, dx_p / sig_p, 0.0)
+        sig_t = np.sqrt(np.maximum(var_a, 0.0))[:, None]
+        gate = 1e-5 * sig_p
 
     if nmom >= 3:
         dx_t = xo - xmpf
@@ -424,7 +442,7 @@ def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
         denom3 = 1 - 3 * s2 + 2 * s3
         with np.errstate(divide='ignore', invalid='ignore'):
             skew_t = (np.sum(wd2 * dx_t, axis=1, keepdims=True) / denom3) / sig_t**3
-        skew_t = np.where((sig_t > 1e-5) & (denom3 > 1e-4), skew_t, 0.0)
+        skew_t = np.where((sig_t > gate) & (denom3 > 1e-4), skew_t, 0.0)
         skew_p = np.sum(z2 * z, axis=1, keepdims=True) * Ne / ((Ne - 1) * (Ne - 2))
         neff = 1.0 / s2
         dS = skew_t - skew_p
@@ -436,7 +454,7 @@ def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
         if nmom >= 4:
             kurt_p = wkurt(dx_p)[:, None]
             kurt_t = wkurt(dx_t, w)[:, None]
-            undef = ~np.isfinite(kurt_t) | ~np.isfinite(kurt_p) | ~(sig_t > 1e-5)
+            undef = ~np.isfinite(kurt_t) | ~np.isfinite(kurt_p) | ~(sig_t > gate)
             kurt_t[undef] = 0.0
             kurt_p[undef] = 0.0
             dK = kurt_t - kurt_p
@@ -456,13 +474,13 @@ def pf_merge_cf(x, xs, loc, xmpf, var_a, w, xo, nmom=4):
     xa = xmpf + sig_t * z
 
     # Where the spread is zero (or the result is not finite), use the resampled particle
-    bad = ~np.isfinite(xa) | np.broadcast_to(sig_p <= 1e-12, xa.shape)
+    bad = ~np.isfinite(xa) | np.broadcast_to(sig_p <= tol_p, xa.shape)
     if np.any(bad):
         xa[bad] = xs[bad]
     return xa
 
 
-def pf_merge_qm(x, xs, loc, xmpf, var_a, w, xo, qm_moments=2):
+def pf_merge_qm(x, xs, loc, xmpf, var_a, w, xo, qm_moments=2, abs_floors=False):
     '''Merge by rank quantile mapping (alternative to pf_merge_cf).
 
     The resampled and current particles are blended as in pf_merge_cf; the blend
@@ -478,6 +496,10 @@ def pf_merge_qm(x, xs, loc, xmpf, var_a, w, xo, qm_moments=2):
     qm_moments : int
         Adjustment after mapping: 2 = exact posterior mean and variance,
         1 = mean only, 0 = none
+    abs_floors : bool
+        False (default): no target variance floor and a zero-spread test
+        relative to the mapped mean (DART pf_update_qm). True: the old absolute
+        values (variance floor 1e-12, spread test 1e-12).
 
     Returns
     -------
@@ -491,7 +513,7 @@ def pf_merge_qm(x, xs, loc, xmpf, var_a, w, xo, qm_moments=2):
     xk = np.take_along_axis(xo, ordo, axis=1)
     wk = np.take_along_axis(w, ordo, axis=1)
     Pk = np.cumsum(wk, axis=1) - wk / 2
-    sig = np.sqrt(np.maximum(var_a, 1e-12))
+    sig = np.sqrt(np.maximum(var_a, 1e-12 if abs_floors else 0.0))
     neff = 1.0 / np.sum(w * w, axis=1)
     r = np.sqrt(5) * np.sqrt(2) * neff**(-0.2) * sig
     X = np.hstack([xk[:, :1] - r[:, None], xk, xk[:, -1:] + r[:, None]])
@@ -511,18 +533,23 @@ def pf_merge_qm(x, xs, loc, xmpf, var_a, w, xo, qm_moments=2):
 
     mu = np.mean(xa, axis=1, keepdims=True)
     sd = np.sqrt(np.sum((xa - mu)**2, axis=1, keepdims=True) / (Ne - 1))
+    if abs_floors:
+        tol_p = 1e-12
+    else:
+        tol_p = 1e-12 * np.maximum(np.abs(mu), np.finfo(float).tiny)
     if qm_moments == 2:
-        xa = xmpf[:, None] + (xa - mu) * (sig[:, None] / np.maximum(sd, 1e-12))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            xa = xmpf[:, None] + (xa - mu) * (sig[:, None] / np.maximum(sd, tol_p))
     elif qm_moments == 1:
         xa = xa - mu + xmpf[:, None]
 
-    bad = ~np.isfinite(xa) | np.broadcast_to(sd <= 1e-12, xa.shape)
+    bad = ~np.isfinite(xa) | np.broadcast_to(sd <= tol_p, xa.shape)
     if np.any(bad):
         xa[bad] = xs[bad]
     return xa
 
 
-def kddm(x, xo, w):
+def kddm(x, xo, w, abs_floors=False):
     '''Kernel density distribution mapping (KDDM) for one variable.
 
     Maps the particles x onto the weighted posterior distribution of xo by
@@ -539,6 +566,9 @@ def kddm(x, xo, w):
         Particles defining the posterior (length Ne)
     w : np.ndarray
         Posterior weights of xo (length Ne)
+    abs_floors : bool
+        False (default): the floor on std(x) for the bandwidth is relative,
+        1e-12*max(|mean(x)|, std(xo)). True: the old absolute floor 1e-12.
 
     Returns
     -------
@@ -549,8 +579,13 @@ def kddm(x, xo, w):
     xd = xo[srt]
     w_sort = w[srt]
 
-    prior_std = max(np.std(x, ddof=1), 1e-12)
-    bw_scale = 1.0 / max(np.sqrt(2) * prior_std * Ne**(-0.2), 1e-15)
+    if abs_floors:
+        prior_std = max(np.std(x, ddof=1), 1e-12)
+        bw_scale = 1.0 / max(np.sqrt(2) * prior_std * Ne**(-0.2), 1e-15)
+    else:
+        scale = max(abs(np.mean(x)), np.std(xo, ddof=1), np.finfo(float).tiny)
+        prior_std = max(np.std(x, ddof=1), 1e-12 * scale)
+        bw_scale = 1.0 / max(np.sqrt(2) * prior_std * Ne**(-0.2), np.finfo(float).tiny)
 
     Z = (x[:, None] - x[None, :]) * bw_scale
     qf = 0.5 + 0.5 * np.sum(Z / np.sqrt(1.0 + Z * Z), axis=1) / Ne
@@ -576,7 +611,7 @@ def kddm(x, xo, w):
     return xa
 
 
-def kddm_rows(x, xo, w, max_elems=4_000_000):
+def kddm_rows(x, xo, w, max_elems=4_000_000, abs_floors=False):
     '''kddm applied to every row of x at once (rows processed in chunks so the
     kernel arrays stay below max_elems elements).
 
@@ -588,6 +623,8 @@ def kddm_rows(x, xo, w, max_elems=4_000_000):
         Particles defining the posterior (Nv x Ne)
     w : np.ndarray
         Posterior weights of xo (Nv x Ne)
+    abs_floors : bool
+        See kddm.
 
     Returns
     -------
@@ -603,8 +640,14 @@ def kddm_rows(x, xo, w, max_elems=4_000_000):
         xd = np.take_along_axis(xoc, srt, axis=1)
         ws = np.take_along_axis(wc, srt, axis=1)
 
-        prior_std = np.maximum(np.std(xc, axis=1, ddof=1), 1e-12)
-        bw = (1.0 / np.maximum(np.sqrt(2) * prior_std * Ne**(-0.2), 1e-15))[:, None, None]
+        if abs_floors:
+            prior_std = np.maximum(np.std(xc, axis=1, ddof=1), 1e-12)
+            bw = (1.0 / np.maximum(np.sqrt(2) * prior_std * Ne**(-0.2), 1e-15))[:, None, None]
+        else:
+            scale = np.maximum(np.maximum(np.abs(np.mean(xc, axis=1)), np.std(xoc, axis=1, ddof=1)),
+                               np.finfo(float).tiny)
+            prior_std = np.maximum(np.std(xc, axis=1, ddof=1), 1e-12 * scale)
+            bw = (1.0 / np.maximum(np.sqrt(2) * prior_std * Ne**(-0.2), np.finfo(float).tiny))[:, None, None]
 
         Z = (xc[:, :, None] - xc[:, None, :]) * bw
         qf = 0.5 + 0.5 * np.sum(Z / np.sqrt(1.0 + Z * Z), axis=2) / Ne

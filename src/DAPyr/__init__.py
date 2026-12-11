@@ -291,8 +291,9 @@ class Expt:
             self.obsParams['n_moments'] = 4       #Moments fitted by the Cornish-Fisher merge (2, 3 or 4)
             self.obsParams['merge_flag'] = 0      #0: Cornish-Fisher moment matching, 1: rank quantile mapping
             self.obsParams['qm_moments'] = 2      #Quantile-mapping adjustment: 2 mean+variance, 1 mean, 0 none
-            self.obsParams['resample_neff'] = 0.98 #Resample/merge an ob only if its Neff < resample_neff*Ne
+            self.obsParams['resample_neff'] = 1.0 #Resample/merge an ob only if its Neff < resample_neff*Ne
             self.obsParams['min_weight'] = 1e-15  #Likelihood weight floor (min normalized weight * Ne); 0 = off
+            self.obsParams['abs_floors'] = False  #True: old absolute merge floors (1e-12, 1e-5) instead of relative ones
 
             #Observation Error Distribution Parameters
             default_gaussian_params = {'mu': 0, 'sigma' : 1}
@@ -471,6 +472,7 @@ class Expt:
             qm_moments: {self.getParam('qm_moments')} # Quantile-mapping adjustment: 2 mean and variance, 1 mean, 0 none
             resample_neff: {self.getParam('resample_neff')} # Resample and merge an observation only if its Neff < resample_neff*Ne
             min_weight: {self.getParam('min_weight')} # Weight floor: no normalized likelihood weight below min_weight/Ne (0 = off)
+            abs_floors: {self.getParam('abs_floors')} # Merge floors: False relative to each variable's scale, True old absolute values
             ------------------------
             Miscellaneous Information
             ------------------------
@@ -996,7 +998,7 @@ def runDA(expt: Expt, maxT : int = None):
       maxiter = expt.getParam('maxiter')
       # LPF options; experiments saved before these existed use the lpf_update defaults
       lpf_opts = {key: expt.getParam(key) for key in
-                  ('n_moments', 'merge_flag', 'qm_moments', 'resample_neff', 'min_weight')}
+                  ('n_moments', 'merge_flag', 'qm_moments', 'resample_neff', 'min_weight', 'abs_floors')}
       lpf_opts = {key: val for key, val in lpf_opts.items() if val is not None}
       seed = expt.getParam('seed')
       # Separate stream for LPF resampling, reproducible when a seed is set

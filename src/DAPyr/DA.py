@@ -120,7 +120,8 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
                e_flag : int, qcpass : np.ndarray,
                L : functools.partial,
                n_moments : int = 4, merge_flag : int = 0, qm_moments : int = 2,
-               resample_neff : float = 0.98, min_weight : float = 1e-15,
+               resample_neff : float = 1.0, min_weight : float = 1e-15,
+               abs_floors : bool = False,
                rng : np.random.Generator = None,
                cache_elems : int = 20_000_000):
     '''Performs a Local Particle Filter update (Poterjoy 2016, 2022), following
@@ -179,10 +180,17 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
     resample_neff : float, optional
         An observation is resampled and merged only when the effective ensemble size of
         its tempered weights is below resample_neff*Ne; otherwise nearby variables only
-        accumulate its weights. Default 0.98; 1.0 merges unless weights are uniform.
+        accumulate its weights. Default 1.0: merge unless the weights are uniform.
+        An observation with no tempering left in a pass (beta = 0), or with exactly
+        uniform weights, is never resampled or merged.
     min_weight : float, optional
         Weight floor: each observation's likelihood is tempered so that no normalized
         weight falls below min_weight/Ne. 0 turns it off. Default 1e-15.
+    abs_floors : bool, optional
+        False (default): the merges' zero-spread tests, target variance floor and
+        skewness/kurtosis gates are relative to each variable's mean/spread (DART
+        pf_abs_floors = .false.). True: the old absolute values (1e-12, 1e-5), meant
+        for O(1) variables.
     rng : np.random.Generator, optional
         Random number generator for resampling. Default: a new unseeded generator.
     cache_elems : int, optional
@@ -297,21 +305,24 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
                 e_flag = 1
                 return np.nan, e_flag
 
-            # Skip resampling and merging if few particles would be removed
+            # Skip resampling and merging if few particles would be removed. An ob
+            # with no tempering left (beta = 0) or exactly uniform weights is never
+            # resampled: Ne*sum(w^2) of uniform weights can round to just above 1.
             w = omega[iy[i]]
-            if 1 > resample_neff * Ne * np.sum(w**2):
+            if (not beta[iy[i]] > 0) or np.max(w) == np.min(w) \
+                    or not (1 < resample_neff * Ne * np.sum(w**2)):
                 continue
 
             ind = MISC.systematic_sampling(w, rng)
             loc = C[i] * beta
             if merge_flag == 1:
-                z = MISC.pf_merge_qm(z, zo[:, ind], loc, zm, zv, omega, zo, qm_moments)
+                z = MISC.pf_merge_qm(z, zo[:, ind], loc, zm, zv, omega, zo, qm_moments, abs_floors)
             else:
-                z = MISC.pf_merge_cf(z, zo[:, ind], loc, zm, zv, omega, zo, n_moments)
+                z = MISC.pf_merge_cf(z, zo[:, ind], loc, zm, zv, omega, zo, n_moments, abs_floors)
 
         # KDDM with the weights after the last observation
         if kddm_flag == 1 and Ny > 0:
-            z = MISC.kddm_rows(z, zo, omega)
+            z = MISC.kddm_rows(z, zo, omega, abs_floors=abs_floors)
 
         max_res = np.max(res[iy]) if Ny > 0 else 0.0
         if niter == maxiter:

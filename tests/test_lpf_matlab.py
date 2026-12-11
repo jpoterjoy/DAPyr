@@ -38,7 +38,8 @@ class TestLPFMatlab(unittest.TestCase):
             Ne = x.shape[1]
             L = dap.OBS_ERRORS.get_likelihood(0, {'mu': 0, 'sigma': np.sqrt(float(d['var_y']))})
             xa, e_flag = dap.DA.lpf_update(x.copy(), hx, y, d['H'], d['C'], frac_neff*Ne, 0.0, maxiter,
-                                           kddm_flag, 0, d['qc'], L, rng = DetRng())
+                                           kddm_flag, 0, d['qc'], L, rng = DetRng(),
+                                           resample_neff = 0.98)  # MATLAB reference threshold
             self.assertEqual(e_flag, 0)
             return xa
 
