@@ -84,8 +84,8 @@ The *obsParams* attribute stores all parameters relating to the observations to 
      - 0.005
      - Localization radius of influence
    * - `roi_x`, `roi_y`, `roi_z`
-     - 10000, 10000, 150
-     - QG: Gaussian localization radii (m) in x, y (periodic) and between layers (layer distance = mean layer thickness)
+     - 50000, 50000, 1250
+     - QG: Gaussian localization radii (m) in x, y (periodic) and between layers (layer distance = mean layer thickness, 1250 m with the default layers). QG winds are O(0.01-0.1) m/s with the default parameters: set the observation error `sigma` accordingly (e.g. 0.01), not the default 1
    * - `true_obs_err_dist`
      - 0
      - Flag to select observation error distribution to generate observations with (see :doc:`sample_errors <../refguide/obserrs>` )

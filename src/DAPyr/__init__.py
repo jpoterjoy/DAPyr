@@ -345,9 +345,9 @@ class Expt:
             #Localization
             self.obsParams['localize'] = 1
             self.obsParams['roi'] = 0.005
-            self.obsParams['roi_x'] = 10000.0 #QG: Gaussian localization radii (m) in x, y and between layers
-            self.obsParams['roi_y'] = 10000.0
-            self.obsParams['roi_z'] = 150.0
+            self.obsParams['roi_x'] = 50000.0 #QG: localization radii (m) in x, y and between layers (~3 grid spacings at qg_nx 64)
+            self.obsParams['roi_y'] = 50000.0
+            self.obsParams['roi_z'] = 1250.0  #QG: mean layer distance, so the two layers are coupled (rho ~0.6 for the Gaussian)
             #EnKF Parameters
             self.obsParams['inf_flag'] = 0 #Default No Inflation
             self.obsParams['gamma'] = 0.30
