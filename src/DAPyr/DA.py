@@ -41,7 +41,8 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
     e_flag : int
         Error flag
     qc : np.ndarray
-        Array of length Ny repesenting quality control of observations
+        Array of length Ny repesenting quality control of observations (nonzero: failed). Failed observations are
+        not assimilated and do not enter the Anderson (2009) inflation estimate (as in lpf_update).
     use_numba : bool, optional
         Serial observation loop in Python, the update of each observation in a numba kernel (MISC.ensrf_ob_nb; rows
         split across numba threads). The dot products are sequential sums over members instead of BLAS, so results
@@ -78,13 +79,21 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
     Nx, Ne = xf.shape
 
     use_nb = use_numba or fused
+    fail = np.asarray(qc).reshape(-1) != 0  # QC-failed observations: not assimilated
     if inf_flag == 3: #Anderson Inflation
         infs, infs_y = kwargs['infs'], kwargs['infs_y']
         var_infs, var_infs_y = kwargs['var_infs'], kwargs['var_infs_y']
-        xf, infs, var_infs = INFLATION.do_Anderson2009(xf, hx, y, infs, var_infs, HC, var_y,
-                                                       use_numba=use_nb, sparse=sparse)
-        hx, infs_y, var_infs_y = INFLATION.do_Anderson2009(hx, hx, y, infs_y, var_infs_y, HCH, var_y,
+        if np.any(fail) and not np.all(fail):  # estimate the inflation from the observations that pass QC
+            ok = ~fail
+            xf, infs, var_infs = INFLATION.do_Anderson2009(xf, hx[ok], y[ok], infs, var_infs, HC[ok], var_y,
                                                            use_numba=use_nb, sparse=sparse)
+            hx, infs_y, var_infs_y = INFLATION.do_Anderson2009(hx, hx[ok], y[ok], infs_y, var_infs_y, HCH[ok], var_y,
+                                                               use_numba=use_nb, sparse=sparse)
+        else:
+            xf, infs, var_infs = INFLATION.do_Anderson2009(xf, hx, y, infs, var_infs, HC, var_y,
+                                                           use_numba=use_nb, sparse=sparse)
+            hx, infs_y, var_infs_y = INFLATION.do_Anderson2009(hx, hx, y, infs_y, var_infs_y, HCH, var_y,
+                                                               use_numba=use_nb, sparse=sparse)
     
     xm = np.mean(xf, axis = -1)[:,None]
     hxm = np.mean(hx, axis = -1)[:, None]
@@ -110,7 +119,7 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
         yv = np.ascontiguousarray(y[:, 0], dtype=float)
         if not sparse:
             sptr = sidx = optr = oidx = np.zeros(1, dtype=np.int64)
-        skip = np.zeros(Ny, dtype=np.bool_)
+        skip = np.ascontiguousarray(fail, dtype=np.bool_)
         if fused:
             MISC.ensrf_fused(xm, xp, hxm, hxp, yv, HC, HCH, float(var_y), skip, sparse, sptr, sidx, optr, oidx)
         else:
@@ -125,6 +134,8 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
     elif sparse:
         xm, hxm = xm.copy(), hxm.copy()
         for i in range(Ny):
+            if fail[i]:
+                continue
             r, ro = sidx[sptr[i]:sptr[i + 1]], oidx[optr[i]:optr[i + 1]]
             d = (y[i, :] - hxm[i, :])
             hxo = hxp[i, :].copy()
@@ -138,6 +149,8 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
             hxp[ro] = hxp[ro] - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
     else:
         for i in range(Ny):
+            if fail[i]:
+                continue
             d = (y[i, :] - hxm[i, :])
             hxo = hxp[i, :]
             var_den = np.dot(hxo, hxo)/(Ne-1) + var_y

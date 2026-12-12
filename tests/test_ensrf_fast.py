@@ -118,6 +118,26 @@ class TestEnSRFFast(unittest.TestCase):
             self.assertTrue(all(np.array_equal(u, v) for u, v in zip(case, copies)), kw)
 
 
+class TestEnSRFQC(unittest.TestCase):
+    def test_failed_obs_not_assimilated(self):
+        # QC-failed observations are skipped (update and Anderson inflation): same result as removing their rows
+        for loc_fn, roi in (('gauss', 0.005), ('gc', 0.1)):
+            xf, hx, y, C, HCH = _setup(seed=9, roi=roi, loc_fn=loc_fn)
+            Ny = len(y)
+            qc = np.zeros(Ny); qc[[1, 4, 5, 12]] = 1
+            keep = qc == 0
+            sub = (xf, hx[keep], y[keep], C[keep], HCH[np.ix_(keep, keep)])
+            for inf_flag in (0, 1, 2, 3):
+                for kw in PATHS:
+                    a = _run((xf, hx, y, C, HCH), inf_flag, qc=qc, **kw)
+                    b = _run(sub, inf_flag, **kw)
+                    self.assertLess(_rel(b[0], a[0]), 1e-12 if inf_flag != 3 else 1e-7, (loc_fn, inf_flag, kw))
+                    if inf_flag == 3:
+                        self.assertLess(_rel(b[1], a[1]), 1e-7, (loc_fn, kw))   # state inflation
+                        self.assertTrue(np.array_equal(a[3], b[3]))               # variances unchanged
+                    c = _run((xf, hx, y, C, HCH), inf_flag, **kw)
+                    self.assertGreater(_rel(c[0], a[0]), 1e-6)                    # the failed obs mattered
+
 class TestEnSRFCycled(unittest.TestCase):
     def _cycle(self, base, paths):
         out = []
