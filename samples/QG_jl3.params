@@ -1,0 +1,80 @@
+#JEDI-like two-layer QG experiment (jl3): 80x20 grid on a 40,000 x 10,000 km doubly periodic channel,
+#two layers (H1 6000 m, delta 1.5), background jets U1 = 35 m/s, U2 = 15 m/s, 24 h DA cycles.
+#Climate: eddy wind sd about 25/12 m/s (upper/lower), error-doubling time about 1.6 days.
+#Wind observations (h_flag 3) every 8th x 4th grid point in both layers; DA settings are the tuned
+#Ne 40 values for this network (EnSRF and LPF, Gaspari-Cohn localization).
+#For the 50 off-grid stations in QG_jl3_stations.txt, set obs_xy (see that file); with stations and
+#hi-res-nature model error the EnSRF did better with roi_x = roi_y = 4.0e6 (3-seed screen).
+#Requires pyqg-jax:  pip install "DAPyr[qg]"
+
+#Loading this file spins up the truth and members (200 days each); expect a few minutes.
+
+#Words after '#' will be ignored
+
+expt_name="QG_jl3"
+
+###################
+#Basic Parameters
+###################
+T = 100 #Number of DA cycles
+dt = 600.0 #Model time step (s)
+Ne = 40 #Number of ensemble members
+seed = -1 #Seed for random number generator (-1: None, >=0: Seed Set)
+
+#######################
+#Observation Parameters
+#######################
+h_flag = 3 #QG wind observations (u, v)
+tau = 144 #Model steps between DA cycles (144 x 600 s = 24 h)
+obf_x = 8 #Observe every 8th grid point in x
+obf_y = 4 #Observe every 4th grid point in y
+obs_layers = (0, 1) #Both layers observed
+true_obs_err_params = {'mu': 0, 'sigma': 2.5} #Observation error sd (m/s)
+assumed_obs_err_params = {'mu': 0, 'sigma': 2.5}
+
+###############
+#Model Parameters
+###############
+model_flag = 3 #Two-layer QG (pyqg-jax)
+qg_nx = 80
+qg_ny = 20
+qg_L = 4.0e7 #Domain length in x (m)
+qg_W = 1.0e7 #Domain width in y (m)
+qg_rek = 4.0e-6 #Bottom drag (1/s)
+qg_filterfac = 23.6
+qg_f = 1.0e-4
+qg_g = 9.81
+qg_beta = 1.5e-11
+qg_rd = 7.0e5 #Deformation radius (m)
+qg_delta = 1.5 #Layer depth ratio H1/H2
+qg_H1 = 6000.0 #Upper-layer depth (m)
+qg_U1 = 35.0 #Upper-layer background flow (m/s)
+qg_U2 = 15.0 #Lower-layer background flow (m/s)
+qg_precision = 'double'
+qg_spinup = 28800 #Spin-up steps for truth and members (28800 x 600 s = 200 days)
+
+#############################
+#Data Assimilation Parameters
+#############################
+expt_flag = 0 #DA scheme used (0: EnSRF, 1: LPF, 2: Nothing)
+
+#Localization (Gaspari-Cohn half-widths, m)
+localize = 1
+loc_fn = 'gc'
+roi_x = 6.0e6
+roi_y = 6.0e6
+roi_z = 1.0e9 #Layers fully coupled
+
+#EnSRF
+inf_flag = 1 #RTPS
+gamma = 0.3
+
+#LPF
+maxiter = 3 #Tempering passes
+Nt_eff = 0.4
+n_moments = 4
+
+#Speed options (LPF and EnSRF)
+use_numba = True
+fused = True
+sparse = True

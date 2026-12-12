@@ -1,0 +1,59 @@
+#High-resolution nature run for the JEDI-like QG experiment (jl3): same physics as QG_jl3.params on a
+#160x40 grid (250 km) with a 300 s time step (600 s is unstable at this resolution), 24 h output.
+#Use it as the truth for imperfect-model experiments with the 80x20 model in QG_jl3.params:
+# - truth for scoring: this run spectrally truncated to 80x20;
+# - observations: winds of this run at the stations in QG_jl3_stations.txt (set obs_xy), plus 2.5 m/s noise.
+#Representativeness error of the 80x20 model at those stations (from an independent hi-res run):
+#about 1.25 m/s upper and 0.45 m/s lower (pooled 0.94), so the assumed obs error sd for DA with the
+#80x20 model is about sqrt(2.5^2 + 0.94^2) = 2.67 m/s.
+#Requires pyqg-jax:  pip install "DAPyr[qg]"
+
+#Without obs_xy the obs are winds at every grid point (25,600 per time); set obs_xy for the stations.
+#Loading this file spins up the run (200 days at 160x40); expect a few minutes.
+
+#Words after '#' will be ignored
+
+expt_name="QG_jl3_nature"
+
+###################
+#Basic Parameters
+###################
+T = 100 #Number of output times (days)
+dt = 300.0 #Model time step (s)
+Ne = 1
+seed = -1
+
+#######################
+#Observation Parameters
+#######################
+h_flag = 3 #QG wind observations (u, v)
+tau = 288 #Model steps between outputs (288 x 300 s = 24 h)
+obs_layers = (0, 1)
+true_obs_err_params = {'mu': 0, 'sigma': 2.5} #Instrument error sd (m/s)
+assumed_obs_err_params = {'mu': 0, 'sigma': 2.5}
+
+###############
+#Model Parameters
+###############
+model_flag = 3
+qg_nx = 160
+qg_ny = 40
+qg_L = 4.0e7
+qg_W = 1.0e7
+qg_rek = 4.0e-6
+qg_filterfac = 23.6
+qg_f = 1.0e-4
+qg_g = 9.81
+qg_beta = 1.5e-11
+qg_rd = 7.0e5
+qg_delta = 1.5
+qg_H1 = 6000.0
+qg_U1 = 35.0
+qg_U2 = 15.0
+qg_precision = 'double'
+qg_spinup = 57600 #57600 x 300 s = 200 days
+
+#############################
+#Data Assimilation Parameters
+#############################
+expt_flag = 2 #No DA: nature run only
