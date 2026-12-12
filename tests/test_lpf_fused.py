@@ -1,6 +1,10 @@
-'''Fused LPF pass (lpf_update(..., fused=True)): bit-identical to the use_numba=True path (dense and sparse, Gaussian
+'''Fused LPF pass (lpf_update(..., fused=True)): agrees with the use_numba=True path (dense and sparse, Gaussian
 and Gaspari-Cohn localization, one and several tempering passes, 2 and 4 moments, rehx), at 1 and 4 numba threads,
-including the random stream left behind; quantile-mapping merge falls back to the per-observation loop.'''
+including the random stream left behind; quantile-mapping merge falls back to the per-observation loop.
+Same arithmetic and random draws, but the compiled code may round differently (bit-identical on Apple M1; on x86
+the two paths differ by up to ~1e-9 relative in one update), so results are compared to a tolerance: UPDATE_TOL for
+one update, CYCLE_TOL for a few cycles (where differences grow chaotically; a flipped resampling decision would
+give O(1) differences and still fail).'''
 import sys
 import unittest
 sys.path.insert(0, "src")
@@ -37,10 +41,24 @@ def _run(xf, H, C, L, seed, **kw):
     return xa, e, r.random(), d
 
 
+UPDATE_TOL = 1e-7    # max |a - b| / max |a| for one update (observed on x86: <= 2e-9 states, 8e-9 beta)
+CYCLE_TOL = 1e-3     # the same over a few cycles (observed on x86: <= 2e-5)
+
+
+def _rel(a, b):
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    if a.shape != b.shape or not np.array_equal(np.isnan(a), np.isnan(b)):
+        return np.inf
+    ok = ~np.isnan(a)
+    if not ok.any():
+        return 0.0
+    return float(np.max(np.abs(a[ok] - b[ok])) / max(np.max(np.abs(a[ok])), 1e-300))
+
+
 def _same(a, b):
-    return (np.array_equal(a[0], b[0]) and a[1] == b[1] and a[2] == b[2]
-            and all(np.array_equal(u, v, equal_nan=True) for u, v in zip(a[3]['uniq'], b[3]['uniq']))
-            and all(np.array_equal(u, v) for u, v in zip(a[3]['beta'], b[3]['beta'])))
+    return (_rel(a[0], b[0]) <= UPDATE_TOL and a[1] == b[1] and a[2] == b[2]
+            and all(_rel(u, v) <= UPDATE_TOL for u, v in zip(a[3]['uniq'], b[3]['uniq']))
+            and all(_rel(u, v) <= UPDATE_TOL for u, v in zip(a[3]['beta'], b[3]['beta'])))
 
 
 class TestPairwiseSum(unittest.TestCase):
@@ -108,7 +126,7 @@ class TestFusedUpdate(unittest.TestCase):
         for fused in (False, True):
             outs.append(dap.DA.lpf_update(xf, H @ xf, H @ xf[:, :1], H, C, 12.0, 0.0, 1, 1, 0, np.zeros(len(H)), L,
                                           rng=np.random.default_rng(0), use_numba=True, fused=fused)[0])
-        self.assertTrue(np.array_equal(outs[0], outs[1]))
+        self.assertLessEqual(_rel(outs[0], outs[1]), UPDATE_TOL)
 
     def test_kddm_abs_floors_and_merge_fallback(self):
         xf, H, C, L = _setup(seed=4)
@@ -121,7 +139,7 @@ class TestFusedUpdate(unittest.TestCase):
                                           np.zeros(len(H)), dap.OBS_ERRORS.get_likelihood(0, {'mu': 0, 'sigma': 1}),
                                           rng=r, use_numba=True, fused=fused, **kw)
                 outs.append((xa, r.random()))
-            self.assertTrue(np.array_equal(outs[0][0], outs[1][0]) and outs[0][1] == outs[1][1], kw)
+            self.assertTrue(_rel(outs[0][0], outs[1][0]) <= UPDATE_TOL and outs[0][1] == outs[1][1], kw)
 
     def test_gc_sparse_agrees_with_dense(self):
         # GC rows are exactly zero beyond 2c: the sparse pass skips them; the dense pass re-maps them toward their
@@ -154,7 +172,7 @@ class TestFusedCycled(unittest.TestCase):
                 for loc_fn, roi in (('gauss', 0.005), ('gc', 0.1)):
                     a, b = self._cycle(base, h_flag=h_flag, maxiter=maxiter, loc_fn=loc_fn, roi=roi)
                     for u, v in zip(a, b):
-                        self.assertTrue(np.array_equal(u, v), (h_flag, maxiter, loc_fn))
+                        self.assertLessEqual(_rel(u, v), CYCLE_TOL, (h_flag, maxiter, loc_fn))
 
     @unittest.skipUnless(HAVE_JAX, 'jax / pyqg-jax not installed')
     def test_qg(self):
@@ -164,7 +182,7 @@ class TestFusedCycled(unittest.TestCase):
         for loc_fn, sparse in (('gauss', False), ('gc', True)):
             a, b = self._cycle(base, loc_fn=loc_fn, sparse=sparse)
             for u, v in zip(a, b):
-                self.assertTrue(np.array_equal(u, v), (loc_fn, sparse))
+                self.assertLessEqual(_rel(u, v), CYCLE_TOL, (loc_fn, sparse))
 
 
 if __name__ == "__main__":

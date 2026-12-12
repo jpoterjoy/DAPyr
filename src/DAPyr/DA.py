@@ -191,8 +191,8 @@ def _lpf_sparse_pass(z, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, re
                      n_moments, qm_moments, use_numba, diag, fast=False, abs_floors=False, uninf=None, fused=False):
     '''One LPF pass (regularization + update) restricted, per observation, to the rows with rho > 0 and the
     observation's own row. Same arithmetic as the dense pass on those rows; rows with rho = 0 are left as they are.
-    fused (CF merge only): the observation loops run in MISC.lpf_fused_reg / lpf_fused_pass (bit-identical to
-    use_numba=True). Returns (z, beta, res, omega of all rows after the last observation, ok).'''
+    fused (CF merge only): the observation loops run in MISC.lpf_fused_reg / lpf_fused_pass (same arithmetic as
+    use_numba=True; equal to it to rounding). Returns (z, beta, res, omega of all rows after the last observation, ok).'''
     zo = z.copy()
     if fused:
         return _lpf_sparse_pass_fused(z, zo, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng,
@@ -308,7 +308,7 @@ def _lpf_diag_pass(diag, lw, beta, Ny):
 def _lpf_sparse_pass_fused(z, zo, C, wo, Ne, Ny, Nv, epsilon, N_eff, res, beta_fn, iy1, resample_neff, rng,
                            n_moments, diag, abs_floors, uninf):
     '''_lpf_sparse_pass with use_numba=True and merge_flag 0, both observation loops in numba (MISC.lpf_fused_reg,
-    MISC.lpf_fused_pass); same arithmetic and random draws, so bit-identical to it.'''
+    MISC.lpf_fused_pass); same arithmetic and random draws, so equal to it to rounding (bit-identical on some CPUs).'''
     M = C > 0
     M[np.arange(Ny), iy1] = True                     # rows of each ob: rho > 0 plus its own row (sorted)
     ii, ridx = np.nonzero(M)
@@ -443,7 +443,9 @@ def lpf_update(x : np.ndarray, hx : np.ndarray,
         Run each tempering pass in two numba functions (MISC.lpf_fused_reg for the regularization log-weights,
         MISC.lpf_fused_pass for the whole serial observation loop: weights, resampling test, systematic resampling,
         CF merge), with the rows split across numba threads inside each observation. Same arithmetic and the same
-        random draws as use_numba=True, so the result is bit-identical to it (at any number of numba threads); dense
+        random draws as use_numba=True, so the result equals it to rounding at any number of numba threads
+        (bit-identical on some CPUs, e.g. Apple M1; ~1e-9 relative per update on x86, and cycled runs can then drift
+        apart chaotically or diverge after a flipped resampling decision); dense
         or sparse. Not used with merge_flag = 1 (quantile mapping) or Ne > MISC.PW_MAX_N (7000), which run the
         per-observation loop (use_numba as given). With sparse, takes precedence over fast_sparse. Default False.
     sparse : bool, optional

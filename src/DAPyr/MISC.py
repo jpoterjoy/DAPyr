@@ -1205,7 +1205,9 @@ def lpf_kernels():
 # the use_numba=True path (dense: lpf_obs_weights_nb + pf_merge_cf_nb; sparse: the numpy weight lines of
 # _lpf_sparse_pass, whose sums are numpy's pairwise sums, reproduced by _pw_sum, + pf_merge_cf_rows_nbp), and the
 # same random draws (rng.random, rng.permutation through numba's Generator support, which advances the caller's
-# generator), so the result is bit-identical to that path at any thread count.
+# generator), so the result matches that path at any thread count: bit-identical where the compiler emits the same
+# floating-point operations for both (e.g. Apple M1), otherwise equal to rounding (~1e-9 relative per update on x86;
+# cycled runs then drift apart chaotically, and can diverge if a rounding difference flips a resampling decision).
 # ---------------------------------------------------------------------------
 
 @_nb.njit(cache=True)

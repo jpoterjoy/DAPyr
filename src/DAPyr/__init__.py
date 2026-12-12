@@ -370,7 +370,7 @@ class Expt:
             self.obsParams['sparse'] = False      #LPF and EnSRF: update only rows with rho > 0 per ob (exact for the EnSRF; LPF: bootstrap PF at rho = 1)
             self.obsParams['use_numba'] = False   #LPF and EnSRF: numba kernels (LPF weights/moments/CF merge; EnSRF per-ob update, Anderson inflation); agree to rounding
             self.obsParams['fast_sparse'] = False #LPF (with sparse): fused numba sparse pass; non-exact, verify by scores
-            self.obsParams['fused'] = False       #LPF and EnSRF: whole observation loop (of each pass) in numba (threads over rows); bit-identical to use_numba
+            self.obsParams['fused'] = False       #LPF and EnSRF: whole observation loop (of each pass) in numba (threads over rows); same arithmetic as use_numba (LPF: equal to rounding on x86)
 
             #Observation Error Distribution Parameters
             default_gaussian_params = {'mu': 0, 'sigma' : 1}
