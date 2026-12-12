@@ -367,10 +367,10 @@ class Expt:
             self.obsParams['min_weight'] = 1e-15  #Likelihood weight floor (min normalized weight * Ne); 0 = off
             self.obsParams['abs_floors'] = False  #True: old absolute merge floors (1e-12, 1e-5) instead of relative ones
             self.obsParams['rehx'] = True         #LPF: recompute h(x) from the updated state before each tempering pass after the first
-            self.obsParams['sparse'] = False      #LPF: update only rows with rho > 0 per ob (bootstrap PF at rho = 1)
-            self.obsParams['use_numba'] = False   #LPF: numba kernels for weights/moments/CF merge (agree to rounding)
+            self.obsParams['sparse'] = False      #LPF and EnSRF: update only rows with rho > 0 per ob (exact for the EnSRF; LPF: bootstrap PF at rho = 1)
+            self.obsParams['use_numba'] = False   #LPF and EnSRF: numba kernels (LPF weights/moments/CF merge; EnSRF per-ob update, Anderson inflation); agree to rounding
             self.obsParams['fast_sparse'] = False #LPF (with sparse): fused numba sparse pass; non-exact, verify by scores
-            self.obsParams['fused'] = False       #LPF: whole observation loop of each pass in numba (threads over rows); bit-identical to use_numba
+            self.obsParams['fused'] = False       #LPF and EnSRF: whole observation loop (of each pass) in numba (threads over rows); bit-identical to use_numba
 
             #Observation Error Distribution Parameters
             default_gaussian_params = {'mu': 0, 'sigma' : 1}
@@ -539,8 +539,8 @@ class Expt:
             -----Kalman Filter (EnSRF)-----
             inf_flag: {self.getParam('inf_flag')} # Inflation Method
                   0: No Inflation
-                  1: Relaxation to Prior Perturbation (RTPP)
-                  2: Relaxation to Prior Spread (RTPS)
+                  1: Relaxation to Prior Spread (RTPS)
+                  2: Relaxation to Prior Perturbation (RTPP)
                   3: Anderson Adaptive Inflation
             gamma: {self.getParam('gamma')} # RTPS/RTPP parameter
             init_infs: {self.getParam('init_infs')} # Initial Mean and Variance of Inflation Parameter Estimate for Adaptive Inflation
@@ -1112,6 +1112,8 @@ def runDA(expt: Expt, maxT : int = None):
                   ('n_moments', 'merge_flag', 'qm_moments', 'resample_neff', 'min_weight', 'abs_floors',
                    'sparse', 'use_numba', 'fast_sparse', 'fused')}
       lpf_opts = {key: val for key, val in lpf_opts.items() if val is not None}
+      # The same Expt parameters select the EnSRF kernels (use_numba, fused, sparse)
+      ensrf_opts = {key: lpf_opts[key] for key in ('use_numba', 'fused', 'sparse') if key in lpf_opts}
       # Recompute h(x) between tempering passes (default; experiments saved before the option existed get it too)
       lpf_rehx = expt.getParam('rehx') is not False and expt.getParam('rehx') != 0
       seed = expt.getParam('seed')
@@ -1246,7 +1248,8 @@ def runDA(expt: Expt, maxT : int = None):
             match expt_flag:
                   case 0: #Deterministic EnKF
                         da_results = DA.EnSRF_update(xf, hx, Y[:, t], C, HC, var_y, inf_flag, e_flag, qaqcpass, 
-                                                     infs = infs, infs_y = infs_y, var_infs = var_infs, var_infs_y = var_infs_y, gamma = gamma)
+                                                     infs = infs, infs_y = infs_y, var_infs = var_infs, var_infs_y = var_infs_y, gamma = gamma,
+                                                     **ensrf_opts)
                         if len(da_results) == 2:
                               xa, e_flag = da_results
                         else:

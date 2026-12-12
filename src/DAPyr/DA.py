@@ -18,7 +18,8 @@ def _skip_mask(uninf, Ny):
 def EnSRF_update(xf : np.ndarray, hx : np.ndarray, 
                  y : np.ndarray, HC : np.ndarray, HCH: np.ndarray,
                  var_y : float, inf_flag:int,
-                 e_flag : int, qc : np.ndarray, **kwargs):
+                 e_flag : int, qc : np.ndarray, use_numba : bool = False, fused : bool = False,
+                 sparse : bool = False, **kwargs):
     '''Performs an Ensemble Square Root Filter update based on Whitaker and Hamill (2002).
     
     Parameters
@@ -41,6 +42,20 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
         Error flag
     qc : np.ndarray
         Array of length Ny repesenting quality control of observations
+    use_numba : bool, optional
+        Serial observation loop in Python, the update of each observation in a numba kernel (MISC.ensrf_ob_nb; rows
+        split across numba threads). The dot products are sequential sums over members instead of BLAS, so results
+        agree with the numpy path to rounding (not bit for bit). Also selects the numba Anderson (2009) inflation
+        (inf_flag 3). Default False.
+    fused : bool, optional
+        Whole serial observation loop in one numba function (MISC.ensrf_fused); same arithmetic as use_numba=True, so
+        bit-identical to it at any number of numba threads (implies the numba Anderson inflation). Default False.
+    sparse : bool, optional
+        Per observation, update only the state rows with C[i] > 0 and the obs-space rows with HCH[i] > 0 (plus the
+        observation's own row). Rows with rho = 0 get a zero gain, so this is the dense result, and it saves work
+        only with compact-support localization (Expt loc_fn 'gc'). Default False.
+    The three options use the Expt parameter names of the LPF (use_numba, fused, sparse), so one Expt setting applies
+    to both filters.
 
     Returns
     --------
@@ -62,17 +77,19 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
     Ny = len(y[:, 0])
     Nx, Ne = xf.shape
 
+    use_nb = use_numba or fused
     if inf_flag == 3: #Anderson Inflation
         infs, infs_y = kwargs['infs'], kwargs['infs_y']
         var_infs, var_infs_y = kwargs['var_infs'], kwargs['var_infs_y']
-        xf, infs, var_infs = INFLATION.do_Anderson2009(xf, hx, y, infs, var_infs, HC, var_y)
-        hx, infs_y, var_infs_y = INFLATION.do_Anderson2009(hx, hx, y, infs_y, var_infs_y, HCH, var_y)
+        xf, infs, var_infs = INFLATION.do_Anderson2009(xf, hx, y, infs, var_infs, HC, var_y,
+                                                       use_numba=use_nb, sparse=sparse)
+        hx, infs_y, var_infs_y = INFLATION.do_Anderson2009(hx, hx, y, infs_y, var_infs_y, HCH, var_y,
+                                                           use_numba=use_nb, sparse=sparse)
     
     xm = np.mean(xf, axis = -1)[:,None]
     hxm = np.mean(hx, axis = -1)[:, None]
 
     xp = xf - xm #Nx x Ne
-    xpo = copy.deepcopy(xp) #Original perturbation
     hxp = hx - hxm # Ny x Ne
     #one obs at a time
     if e_flag !=0:
@@ -82,25 +99,63 @@ def EnSRF_update(xf : np.ndarray, hx : np.ndarray,
         e_flag = 1
         return np.nan, e_flag
 
-    for i in range(Ny):
-        d = (y[i, :] - hxm[i, :])
-        hxo = hxp[i, :]
-        var_den = np.dot(hxo, hxo)/(Ne-1) + var_y
-        P = np.dot(xp, hxo)/(Ne - 1)
-        P = P*HC[i, :]
-        K = P/var_den
-        xm = xm + K[:, np.newaxis]*d[:, np.newaxis]
+    if use_nb or sparse:
+        HC = np.ascontiguousarray(HC, dtype=float)
+        HCH = np.ascontiguousarray(HCH, dtype=float)
+    if sparse:
+        sptr, sidx, optr, oidx = MISC.ensrf_rows(HC, HCH)
+    if use_nb:
+        xm, hxm = np.ascontiguousarray(xm[:, 0]), np.ascontiguousarray(hxm[:, 0])
+        xp, hxp = np.ascontiguousarray(xp, dtype=float), np.ascontiguousarray(hxp, dtype=float)
+        yv = np.ascontiguousarray(y[:, 0], dtype=float)
+        if not sparse:
+            sptr = sidx = optr = oidx = np.zeros(1, dtype=np.int64)
+        skip = np.zeros(Ny, dtype=np.bool_)
+        if fused:
+            MISC.ensrf_fused(xm, xp, hxm, hxp, yv, HC, HCH, float(var_y), skip, sparse, sptr, sidx, optr, oidx)
+        else:
+            hxo = np.empty(Ne)
+            part = np.zeros((Ne + MISC.ENSRF_BS - 1) // MISC.ENSRF_BS)
+            for i in range(Ny):
+                if skip[i]:
+                    continue
+                MISC.ensrf_ob_nb(xm, xp, hxm, hxp, i, yv[i], HC, HCH, float(var_y), sparse, sptr, sidx, optr, oidx,
+                                 hxo, part)
+        xm = xm[:, None]
+    elif sparse:
+        xm, hxm = xm.copy(), hxm.copy()
+        for i in range(Ny):
+            r, ro = sidx[sptr[i]:sptr[i + 1]], oidx[optr[i]:optr[i + 1]]
+            d = (y[i, :] - hxm[i, :])
+            hxo = hxp[i, :].copy()
+            var_den = np.dot(hxo, hxo)/(Ne-1) + var_y
+            beta = 1/(1 + np.sqrt(var_y/var_den))
+            K = (np.dot(xp[r], hxo)/(Ne - 1))*HC[i, r]/var_den
+            xm[r] = xm[r] + K[:, np.newaxis]*d[:, np.newaxis]
+            xp[r] = xp[r] - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
+            K = (np.dot(hxp[ro], hxo)/(Ne - 1))*HCH[i, ro]/var_den
+            hxm[ro] = hxm[ro] + K[:, np.newaxis]*d[:, np.newaxis]
+            hxp[ro] = hxp[ro] - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
+    else:
+        for i in range(Ny):
+            d = (y[i, :] - hxm[i, :])
+            hxo = hxp[i, :]
+            var_den = np.dot(hxo, hxo)/(Ne-1) + var_y
+            P = np.dot(xp, hxo)/(Ne - 1)
+            P = P*HC[i, :]
+            K = P/var_den
+            xm = xm + K[:, np.newaxis]*d[:, np.newaxis]
 
-        beta = 1/(1 + np.sqrt(var_y/var_den))
-        xp = xp - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
+            beta = 1/(1 + np.sqrt(var_y/var_den))
+            xp = xp - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
 
-        P = np.dot(hxp, hxo)/(Ne - 1)
-        P = P*HCH[i, :]
-        K = P/var_den
+            P = np.dot(hxp, hxo)/(Ne - 1)
+            P = P*HCH[i, :]
+            K = P/var_den
 
-        hxm = hxm + K[:, np.newaxis]*d[:, np.newaxis]
-        beta = 1/(1 + np.sqrt(var_y/var_den))
-        hxp = hxp - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
+            hxm = hxm + K[:, np.newaxis]*d[:, np.newaxis]
+            beta = 1/(1 + np.sqrt(var_y/var_den))
+            hxp = hxp - beta*np.dot(K[:, np.newaxis], hxo[np.newaxis, :])
 
     match inf_flag:
         case 0: #Nothing

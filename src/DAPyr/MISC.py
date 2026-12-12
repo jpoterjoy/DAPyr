@@ -1530,3 +1530,131 @@ def lpf_fused_pass(z, zo, C, A, eps, beta, iy1, nx, skip, sparse, rptr, ridx, re
                 if np.isnan(zm[v]):
                     return 1, uniq, last_any
     return 0, uniq, last_any
+
+
+# ---------------------------------------------------------------------------
+# Serial EnSRF (Whitaker & Hamill 2002) kernels: EnSRF_update(..., use_numba=True / fused=True / sparse=True).
+# Per observation i (hxo = obs-space perturbations of ob i, d = y_i - mean h_i(x)):
+#   var_den = hxo.hxo/(Ne-1) + var_y, beta = 1/(1 + sqrt(var_y/var_den)),
+#   for every row v (state rows with rho = C[i, v]; obs-space rows with rho = HCH[i, v]):
+#   K = (xp[v].hxo/(Ne-1))*rho/var_den, xm[v] += K*d, xp[v] -= beta*(K*hxo),
+# the same arithmetic, in the same order, as the numpy lines of EnSRF_update except the dot products, which are
+# sequential sums over members here (BLAS in numpy), so the two agree to rounding. Rows are split across numba
+# threads (prange); every row's arithmetic is fixed, so results do not depend on the number of threads. The
+# self-variance hxo.hxo is a reduction over members in fixed blocks of ENSRF_BS terms (parallel over blocks, blocks
+# combined in order): deterministic at any thread count, and one sequential block for Ne <= ENSRF_BS. With sparse, only
+# the rows listed for the observation (CSR: idx[ptr[i]:ptr[i+1]]) are visited; rows with rho = 0 get K = 0 and are
+# unchanged in the dense loop too, so sparse and dense give the same numbers.
+# ---------------------------------------------------------------------------
+ENSRF_BS = 64
+
+
+@_nb.njit(cache=True)
+def _ensrf_row(m, p, v, hxo, rho, d, var_den, beta, nm1):
+    Ne = hxo.shape[0]
+    s = 0.0
+    for j in range(Ne):
+        s += p[v, j] * hxo[j]
+    P = s / nm1
+    P = P * rho
+    K = P / var_den
+    m[v] = m[v] + K * d
+    for j in range(Ne):
+        p[v, j] = p[v, j] - beta * (K * hxo[j])
+
+
+@_nb.njit(cache=True, parallel=True)
+def _ensrf_one_ob(xm, xp, hxm, hxp, i, yi, crow, hrow, var_y, sparse, sptr, sidx, optr, oidx, hxo, part):
+    '''Update of the state (xm, xp) and obs-space (hxm, hxp) means/perturbations by observation i, in place.'''
+    Nx, Ne = xp.shape
+    Ny = hxp.shape[0]
+    nm1 = Ne - 1.0
+    for j in range(Ne):
+        hxo[j] = hxp[i, j]
+    d = yi - hxm[i]
+    nb = (Ne + ENSRF_BS - 1) // ENSRF_BS
+    if nb == 1:
+        ss = 0.0
+        for j in range(Ne):
+            ss += hxo[j] * hxo[j]
+    else:
+        for b in _nb.prange(nb):
+            s = 0.0
+            for j in range(b * ENSRF_BS, min(Ne, (b + 1) * ENSRF_BS)):
+                s += hxo[j] * hxo[j]
+            part[b] = s
+        ss = 0.0
+        for b in range(nb):
+            ss += part[b]
+    var_den = ss / nm1 + var_y
+    beta = 1 / (1 + np.sqrt(var_y / var_den))
+    nx = (sptr[i + 1] - sptr[i]) if sparse else Nx
+    for a in _nb.prange(nx):
+        v = np.int64(sidx[sptr[i] + a]) if sparse else np.int64(a)
+        _ensrf_row(xm, xp, v, hxo, crow[v], d, var_den, beta, nm1)
+    ny = (optr[i + 1] - optr[i]) if sparse else Ny
+    for a in _nb.prange(ny):
+        v = np.int64(oidx[optr[i] + a]) if sparse else np.int64(a)
+        _ensrf_row(hxm, hxp, v, hxo, hrow[v], d, var_den, beta, nm1)
+
+
+def ensrf_ob_nb(xm, xp, hxm, hxp, i, yi, C, HCH, var_y, sparse, sptr, sidx, optr, oidx, hxo, part):
+    '''One observation of the serial EnSRF in numba (use_numba=True, fused=False); see ensrf_fused.'''
+    _ensrf_one_ob(xm, xp, hxm, hxp, i, yi, C[i], HCH[i], var_y, sparse, sptr, sidx, optr, oidx, hxo, part)
+
+
+@_nb.njit(cache=True, parallel=True)
+def ensrf_fused(xm, xp, hxm, hxp, y, C, HCH, var_y, skip, sparse, sptr, sidx, optr, oidx):
+    '''Whole serial EnSRF observation loop in one numba function (EnSRF_update(..., fused=True)), in place on xm, xp
+    (Nx, Nx x Ne) and hxm, hxp (Ny, Ny x Ne). Observations with skip[i] are not assimilated. Same arithmetic as
+    _ensrf_one_ob (the use_numba=True path), so bit-identical to it at any number of numba threads.'''
+    Nx, Ne = xp.shape
+    Ny = hxp.shape[0]
+    nm1 = Ne - 1.0
+    hxo = np.empty(Ne)
+    nb = (Ne + ENSRF_BS - 1) // ENSRF_BS
+    part = np.zeros(nb)
+    for i in range(Ny):
+        if skip[i]:
+            continue
+        for j in range(Ne):
+            hxo[j] = hxp[i, j]
+        d = y[i] - hxm[i]
+        if nb == 1:
+            ss = 0.0
+            for j in range(Ne):
+                ss += hxo[j] * hxo[j]
+        else:
+            for b in _nb.prange(nb):
+                s = 0.0
+                for j in range(b * ENSRF_BS, min(Ne, (b + 1) * ENSRF_BS)):
+                    s += hxo[j] * hxo[j]
+                part[b] = s
+            ss = 0.0
+            for b in range(nb):
+                ss += part[b]
+        var_den = ss / nm1 + var_y
+        beta = 1 / (1 + np.sqrt(var_y / var_den))
+        nx = (sptr[i + 1] - sptr[i]) if sparse else Nx
+        for a in _nb.prange(nx):
+            v = np.int64(sidx[sptr[i] + a]) if sparse else np.int64(a)
+            _ensrf_row(xm, xp, v, hxo, C[i, v], d, var_den, beta, nm1)
+        ny = (optr[i + 1] - optr[i]) if sparse else Ny
+        for a in _nb.prange(ny):
+            v = np.int64(oidx[optr[i] + a]) if sparse else np.int64(a)
+            _ensrf_row(hxm, hxp, v, hxo, HCH[i, v], d, var_den, beta, nm1)
+
+
+def ensrf_rows(C, HCH):
+    '''CSR row lists of the EnSRF sparse update: for each observation i, the state rows with C[i] > 0 and the
+    obs-space rows with HCH[i] > 0 plus i itself (increasing order). Returns (sptr, sidx, optr, oidx), int64.'''
+    Ny = C.shape[0]
+    ii, vv = np.nonzero(C > 0)
+    sptr = np.zeros(Ny + 1, dtype=np.int64)
+    np.cumsum(np.bincount(ii, minlength=Ny), out=sptr[1:])
+    M = HCH > 0
+    M[np.arange(Ny), np.arange(Ny)] = True
+    oi, ov = np.nonzero(M)
+    optr = np.zeros(Ny + 1, dtype=np.int64)
+    np.cumsum(np.bincount(oi, minlength=Ny), out=optr[1:])
+    return sptr, vv.astype(np.int64), optr, ov.astype(np.int64)
