@@ -20,7 +20,9 @@ Observations (h_flag in the experiment):
       3: horizontal wind (u and/or v, background flow U of each layer included by
          default) at grid points, computed from q by spectral inversion.
 Observation points are every obf_x-th / obf_y-th grid point of the layers in
-obs_layers. Localization is Gaussian in the periodic horizontal distance and the
+obs_layers, or (h_flag 3 with obs_xy set) stations at arbitrary horizontal positions,
+where u and v are evaluated exactly from the model's Fourier series (OffGridWindOperator)
+and localization distances are measured from the station positions. Localization is Gaussian in the periodic horizontal distance and the
 vertical distance between layers (anisotropic, radii roi_x, roi_y, roi_z in m),
 evaluated directly for the observation rows (no Nx x Nx matrix).
 '''
@@ -157,6 +159,14 @@ class QGModel:
                   self._wind_ops[key] = WindOperator(self, points, obs_vars, include_background)
             return self._wind_ops[key]
 
+      def wind_operator_xy(self, positions: np.ndarray, obs_vars=('u', 'v'), include_background: bool = True):
+            '''Cached OffGridWindOperator for observation positions (layer, x, y) (see OffGridWindOperator).'''
+            positions = np.asarray(positions, dtype=float)
+            key = ('xy', positions.tobytes(), positions.shape, tuple(obs_vars), bool(include_background))
+            if key not in self._wind_ops:
+                  self._wind_ops[key] = OffGridWindOperator(self, positions, obs_vars, include_background)
+            return self._wind_ops[key]
+
 
 class WindOperator:
       '''Wind observations h(x): u and/or v at grid points, from the PV state.
@@ -205,6 +215,129 @@ class WindOperator:
                    for i in range(0, X.shape[1], chunk)]
             hx = np.concatenate(out, axis=1)
             return hx[:, 0] if single else hx
+
+
+def _phase_rows(coord, n, d):
+      '''Trigonometric-interpolation rows exp(i k coord) for the n FFT wavenumbers of a periodic grid with spacing d
+      (grid index m at coord m*d). The Nyquist wavenumber (even n) uses cos(k coord), so that the series of a real
+      field is real and equals the grid values at the grid points.'''
+      k = 2*np.pi*np.fft.fftfreq(n, d=d)
+      E = np.exp(1j*np.outer(coord, k))
+      if n % 2 == 0:
+            E[:, n//2] = np.cos(coord*np.pi/d)
+      return E
+
+
+class OffGridWindOperator:
+      '''Wind observations h(x) at arbitrary horizontal positions: u and/or v evaluated exactly from the model's
+      Fourier series (trigonometric interpolation of the spectral u, v fields), linear in q.
+
+      Parameters
+      ----------
+      qg : QGModel
+      positions : np.ndarray
+            (Np, 3) rows (layer, x, y): layer index (0 upper, 1 lower) and horizontal position in m. Coordinates
+            are those of the state arrays: grid index (j, i) sits at (x, y) = (i*dx, j*dy); x, y are periodic
+            with periods L and W.
+      obs_vars : sequence of 'u', 'v'
+            Observed components; observations are ordered variable-major (all positions of obs_vars[0], ...).
+      include_background : bool
+            Add the background zonal flow U of each layer to u.
+
+      At grid points the values equal the gridded u, v of WindOperator to round-off.
+      Calling the operator on (Nx,) or (Nx, Ne) returns (Ny,) or (Ny, Ne), float64.
+      '''
+
+      def __init__(self, qg: QGModel, positions, obs_vars=('u', 'v'), include_background: bool = True):
+            jax = qg._jax
+            jnp = jax.numpy
+            obs_vars = tuple(obs_vars)
+            for var in obs_vars:
+                  if var not in ('u', 'v'):
+                        raise ValueError(f'obs_vars entries must be "u" or "v", got {var}')
+            pos = np.atleast_2d(np.asarray(positions, dtype=float))
+            if pos.shape[1] != 3:
+                  raise ValueError('positions must be (Np, 3) rows (layer, x, y)')
+            layer = pos[:, 0].astype(int)
+            if np.any(layer < 0) or np.any(layer >= qg.nz):
+                  raise ValueError(f'layer indices must be in 0..{qg.nz - 1}')
+            self.positions = pos
+            self.obs_vars = obs_vars
+            self.Ny = len(obs_vars)*len(pos)
+            self._jax = jax
+            self.dtype = qg.dtype
+            nz, ny, nx = qg.shape
+            Ex = _phase_rows(pos[:, 1], nx, qg.dx)/nx      # (Np, nx)
+            Ey = _phase_rows(pos[:, 2], ny, qg.dy)/ny      # (Np, ny)
+            Ex, Ey, lay = jnp.asarray(Ex), jnp.asarray(Ey), jnp.asarray(layer)
+            base_model, template, shape = qg.base_model, qg._template, qg.shape
+            Ubg = jnp.asarray(qg.Ubg if include_background else np.zeros(2))[:, None, None]
+
+            def evaluate(field):
+                  F = jnp.fft.fft2(field)[lay]                # (Np, ny, nx)
+                  return jnp.real(jnp.einsum('pa,pab,pb->p', Ey, F, Ex))
+
+            def q_to_obs(q_flat):
+                  full = base_model.get_full_state(template.update(q=q_flat.reshape(shape)))
+                  fields = {'u': full.u + Ubg, 'v': full.v}
+                  return jnp.concatenate([evaluate(fields[var]) for var in obs_vars])
+            self._apply = jax.jit(jax.vmap(q_to_obs, in_axes=1, out_axes=1))
+
+      def __call__(self, x: np.ndarray, chunk: int = 256) -> np.ndarray:
+            x = np.asarray(x)
+            single = x.ndim == 1
+            X = x[:, None] if single else x
+            out = [np.asarray(self._apply(self._jax.numpy.asarray(X[:, i:i+chunk], dtype=self.dtype)), dtype=float)
+                   for i in range(0, X.shape[1], chunk)]
+            hx = np.concatenate(out, axis=1)
+            return hx[:, 0] if single else hx
+
+
+def station_positions(obs_xy, obs_layers=(0, 1)) -> np.ndarray:
+      '''(len(obs_layers)*S, 3) rows (layer, x, y) of S stations (x, y) observed in each layer (layer-major).'''
+      xy = np.atleast_2d(np.asarray(obs_xy, dtype=float))
+      return np.concatenate([np.column_stack([np.full(len(xy), float(k)), xy]) for k in obs_layers])
+
+
+def _gc_or_gauss(r2, loc_fn):
+      if loc_fn == 'gc':
+            from .MISC import gaspari_cohn
+            return gaspari_cohn(np.sqrt(r2), 1.0)
+      if loc_fn != 'gauss':
+            raise ValueError(f"loc_fn must be 'gauss' or 'gc', got {loc_fn}")
+      return np.exp(-0.5*r2)
+
+
+def localization_rows_xy(positions, shape, roi_x: float, roi_y: float, roi_z: float,
+                         dx: float, dy: float, dz: float, loc_fn: str = 'gauss') -> np.ndarray:
+      '''As localization_rows, for observation positions (layer, x, y) (OffGridWindOperator coordinates): periodic
+      horizontal distances from (x, y) to the grid points (i*dx, j*dy), vertical distance dz*|layer difference|.
+      For positions on grid points the rows equal localization_rows. Returns (Np, Nx).'''
+      nz, ny, nx = shape
+      pos = np.atleast_2d(np.asarray(positions, dtype=float))
+      Lx, Ly = nx*dx, ny*dy
+      ddx = np.abs(np.arange(nx)[None, :]*dx - pos[:, 1:2]) % Lx
+      ddx = np.minimum(ddx, Lx - ddx)
+      ddy = np.abs(np.arange(ny)[None, :]*dy - pos[:, 2:3]) % Ly
+      ddy = np.minimum(ddy, Ly - ddy)
+      ddz = dz*np.abs(np.arange(nz)[None, :] - pos[:, 0:1])
+      r2 = ((ddz/roi_z)**2)[:, :, None, None] + ((ddy/roi_y)**2)[:, None, :, None] + ((ddx/roi_x)**2)[:, None, None, :]
+      return _gc_or_gauss(r2, loc_fn).reshape(len(pos), nz*ny*nx)
+
+
+def localization_obs_xy(positions, shape, roi_x: float, roi_y: float, roi_z: float,
+                        dx: float, dy: float, dz: float, loc_fn: str = 'gauss') -> np.ndarray:
+      '''Localization between observation positions (layer, x, y), same distances as localization_rows_xy.
+      Returns (Np, Np).'''
+      nz, ny, nx = shape
+      pos = np.atleast_2d(np.asarray(positions, dtype=float))
+      Lx, Ly = nx*dx, ny*dy
+      ddx = np.abs(pos[:, None, 1] - pos[None, :, 1]) % Lx
+      ddx = np.minimum(ddx, Lx - ddx)
+      ddy = np.abs(pos[:, None, 2] - pos[None, :, 2]) % Ly
+      ddy = np.minimum(ddy, Ly - ddy)
+      ddz = dz*np.abs(pos[:, None, 0] - pos[None, :, 0])
+      return _gc_or_gauss((ddx/roi_x)**2 + (ddy/roi_y)**2 + (ddz/roi_z)**2, loc_fn)
 
 
 def obs_points(shape, obs_layers=(0, 1), obf_x: int = 1, obf_y: int = 1) -> np.ndarray:

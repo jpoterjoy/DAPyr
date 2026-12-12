@@ -227,9 +227,19 @@ class Expt:
                   # h_flag 0-2: H is the measurement operator on q; h_flag 3 (winds): H only locates each
                   # u/v ob at its grid point (localization), h(x) is the wind operator.
                   qg = self.modelParams['rhs']
-                  points = QG.obs_points(qg.shape, self.obsParams['obs_layers'], self.obsParams['obf_x'], self.obsParams['obf_y'])
-                  if self.obsParams['h_flag'] == 3:
-                        points = np.tile(points, len(self.obsParams['obs_vars']))
+                  obs_pos = None
+                  if self.obsParams['h_flag'] == 3 and self.obsParams.get('obs_xy') is not None:
+                        # Off-grid stations: obs rows (var, layer, station); H marks the nearest grid point (not
+                        # used for localization, which is measured from the station positions)
+                        obs_pos = np.tile(QG.station_positions(self.obsParams['obs_xy'], self.obsParams['obs_layers']),
+                                          (len(self.obsParams['obs_vars']), 1))
+                        ii = np.rint(obs_pos[:, 1]/qg.dx).astype(int) % qg.nx
+                        jj = np.rint(obs_pos[:, 2]/qg.dy).astype(int) % qg.ny
+                        points = np.ravel_multi_index((obs_pos[:, 0].astype(int), jj, ii), qg.shape)
+                  else:
+                        points = QG.obs_points(qg.shape, self.obsParams['obs_layers'], self.obsParams['obf_x'], self.obsParams['obf_y'])
+                        if self.obsParams['h_flag'] == 3:
+                              points = np.tile(points, len(self.obsParams['obs_vars']))
                   H = np.zeros((len(points), Nx))
                   H[np.arange(len(points)), points] = 1.0
             else:
@@ -250,6 +260,16 @@ class Expt:
             loc_fn = self.obsParams.get('loc_fn', 'gauss')
             if qg_flag:
                   # Localization rows of the obs points only (H C without the Nx x Nx matrix)
+                  self.obsParams['C_obs'] = None
+                  if obs_pos is not None:
+                        roi = (self.obsParams['roi_x'], self.obsParams['roi_y'], self.obsParams['roi_z'], qg.dx, qg.dy, qg.dz)
+                        if self.obsParams['localize'] == 1:
+                              self.obsParams['C'] = QG.localization_rows_xy(obs_pos, qg.shape, *roi, loc_fn)
+                              self.obsParams['C_obs'] = QG.localization_obs_xy(obs_pos, qg.shape, *roi, loc_fn)
+                        else:
+                              self.obsParams['C'] = np.ones((Ny, Nx))
+                              self.obsParams['C_obs'] = np.ones((Ny, Ny))
+                        return
                   if self.obsParams['localize'] == 1:
                         self.obsParams['C'] = QG.localization_rows(points, qg.shape, self.obsParams['roi_x'],
                                                                    self.obsParams['roi_y'], self.obsParams['roi_z'],
@@ -343,6 +363,8 @@ class Expt:
             self.obsParams['obs_layers'] = (0, 1)   #Observed layers (0 upper, 1 lower)
             self.obsParams['obs_vars'] = ('u', 'v') #Wind components observed with h_flag 3
             self.obsParams['include_background'] = True #h_flag 3: u includes the background flow U of each layer
+            self.obsParams['obs_xy'] = None #QG h_flag 3: (S, 2) station positions (x, y) in m (grid index i at x = i*dx);
+                                            #None = grid points every obf_x/obf_y. Stations are observed in each obs_layer.
             #Localization
             self.obsParams['localize'] = 1
             self.obsParams['roi'] = 0.005
@@ -464,6 +486,9 @@ class Expt:
                         self.obsParams[key] = val
                   elif self.miscParams.get(key) is not None:
                         self.miscParams[key] = val
+                  elif key == 'obs_xy': # default None (grid-point network)
+                        updateRequired = True
+                        self.obsParams[key] = None if val is None else np.asarray(val, dtype=float)
                   else:
                         warnings.warn('({}, {}) key-value pair not in available configurable parameters. Ignoring.'.format(key, val))
             #Only update parameters if they affect model spinup
@@ -1062,6 +1087,11 @@ def _make_obs_operator(expt: Expt):
             case 3:
                   if expt.getParam('model_flag') != 3:
                         raise ValueError('h_flag 3 (QG winds) requires model_flag 3 (QG)')
+                  obs_xy = expt.obsParams.get('obs_xy')
+                  if obs_xy is not None: # off-grid stations, exact spectral evaluation
+                        return expt.modelParams['rhs'].wind_operator_xy(QG.station_positions(obs_xy, expt.getParam('obs_layers')),
+                                                                        expt.getParam('obs_vars'),
+                                                                        expt.getParam('include_background'))
                   points = np.flatnonzero(H.any(axis=0)) # unique obs points, sorted like QG.obs_points
                   return expt.modelParams['rhs'].wind_operator(points, expt.getParam('obs_vars'),
                                                                expt.getParam('include_background'))
@@ -1119,7 +1149,9 @@ def runDA(expt: Expt, maxT : int = None):
       seed = expt.getParam('seed')
       # Separate stream for LPF resampling, reproducible when a seed is set
       lpf_rng = np.random.default_rng([seed, 1]) if seed is not None and seed >= 0 else np.random.default_rng()
-      HC =  np.matmul(C,H.T)
+      # Obs-obs localization: from the station positions for off-grid QG obs, else C H^T
+      C_obs = expt.obsParams.get('C_obs')
+      HC = np.asarray(C_obs) if C_obs is not None else np.matmul(C,H.T)
       gamma = expt.getParam('gamma')
       assumed_obs_err_dist = expt.getParam('assumed_obs_err_dist')
       assumed_obs_err_params = expt.getParam('assumed_obs_err_params')
@@ -1263,7 +1295,7 @@ def runDA(expt: Expt, maxT : int = None):
                         else:
                               rehx = None
                         xa, e_flag = DA.lpf_update(xf, hx, Y[:, t], H, C, Nt_eff*Ne, min_res, maxiter, kddm_flag, e_flag, qaqcpass, L,
-                                                   rng = lpf_rng, rehx = rehx, **lpf_opts)
+                                                   rng = lpf_rng, rehx = rehx, C_obs = C_obs, **lpf_opts)
                   case 2: # Nothing
                         xa = xf
 
